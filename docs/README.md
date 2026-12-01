@@ -10,6 +10,7 @@ For installation and show operation, start with the [LivePlay README](../README.
 | [Bus architecture](BUS_ARCHITECTURE.md) | Audio graph, output binding, DSP and metering |
 | [Ownership and persistence](OWNERSHIP_MODEL.md) | Project, server, user, machine and session state |
 | [Event plugins](EVENT_PLUGINS.md) | The event system and how to write an in-tree plugin |
+| [OSC interface (planned, 2.7.0)](osc/OSC_OVERVIEW.md) | OSC control and feedback design and decisions; the [implementation guide](osc/OSC_DEV_GUIDE.md) holds the parity matrix and work packages |
 | [Build scripts](../scripts/README.md) | Build, version and localization helpers |
 | [Audio end-to-end checks](../server/tests/e2e/README.md) | Test setup and suite selection |
 | [Documentation site](../docs-site/README.md) | Local preview and API reference maintenance |

@@ -1,0 +1,449 @@
+# OSC control and feedback
+
+> **Status: approved plan, revision 2 (2026-12-01).** Planning document; nothing here is implemented.
+> Target release: **LivePlay 2.7.0**. All design questions are decided (see the Decisions log); deferred work is
+> listed at the end.
+
+LivePlay can be driven and observed over Open Sound Control: lighting desks, audio consoles, TouchOSC-style
+surfaces, Companion and show-control software can fire cues, move faders, read state and receive changes as they
+happen, without speaking HTTP or WebSocket.
+
+The implementation guide for whoever builds it is [OSC_DEV_GUIDE.md](OSC_DEV_GUIDE.md).
+
+## Goals
+
+| Goal | Meaning |
+|---|---|
+| Parity with the API | Everything an **API token** can do or read through REST and WebSocket, OSC can too (D-02). Each catalog entry is a curated address, reachable through the JSON tunnel, or excluded with a stated reason; a check fails the build otherwise (D-16). |
+| Feedback | Any value can be read; any value can be subscribed to; changes are pushed. |
+| Granular subscriptions | Clients subscribe to OSC address patterns, including `*`, `[]`, `{}` and `//`. |
+| Broadcast-all | For clients that can't subscribe, LivePlay pushes a configured subset to configured destinations. |
+| Familiar | Conventions taken from QLab, consoles and lighting desks where they fit LivePlay, each with its source. |
+| Safe | No effect on the audio path; nothing on by default; refuses rather than guesses. |
+
+### Non-goals
+
+- Replacing REST/WebSocket or the Companion module. OSC is a parallel door to the same API.
+- Accounts, tokens, server configuration, the filesystem, uploads and archives over OSC (D-02).
+- OSC *output from cues*: that already exists as the `osc` and `xair` event plugins and is unchanged.
+- Timetag scheduling (bundles run immediately in v1), DNS-SD advertising, OSCQuery.
+
+## Architecture
+
+LivePlay's existing plugins are *event plugins*: compiled-in classes that a cue fires outbound
+(`docs/EVENT_PLUGINS.md`). They cannot host an inbound, stateful interface: no boot lifecycle, no way to observe
+state, and a `Host` of ~15 verbs against ~200 API entries. OSC is therefore a new kind of plugin, a **service
+plugin** (D-01): it starts with the server, runs its own threads, and its **only** handle on LivePlay is an
+`ApiClient` that speaks the public API contract.
+
+```
+                      ┌──────────────────────────── liveplay-server process ────────────────────────────┐
+ OSC clients          │                                                                                  │
+ (UDP/TCP 4482)       │  OSC service plugin (server/src/plugins/osc/)      ControlServer (Crow)           │
+ ────────────────────►│  ┌───────────────────────────────┐   REST over     ┌──────────────────────────┐  │
+ TouchOSC, consoles,  │  │ net I/O thread (asio)          │   loopback      │ AuthGuard (auth, token   │  │
+ Eos, QLab, scripts   │  │  UDP + TCP (SLIP | len-prefix) │ ──────────────► │ limits, secret masking)  │  │
+ ◄────────────────────│  │ dispatcher: address map,       │                 │ route handlers           │  │
+ replies, pushes,     │  │  patterns, coalescing          │ ◄────────────── │ WS commands              │  │
+ broadcast-all        │  │ state model: frames → leaves   │  frames via a   │ broadcast_loop,          │  │
+                      │  │ outbound: per-client queues    │  VIRTUAL SESSION│ broadcast_doc_patch      │  │
+                      │  └──────────────┬────────────────┘  (same frames,  └────────────┬─────────────┘  │
+                      │                 │ ApiClient only    same masking)               │                │
+                      │                 ▼                                               ▼                │
+                      │        (no core headers)                       ProjectState ── AudioEngine       │
+                      │                                                                 render thread    │
+                      └──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Through the front door.** Commands are REST requests over loopback (cpp-httplib, already a dependency), so
+  `AuthGuard`'s auth checks, API-token limits and secret masking apply unchanged. (Crow's in-process
+  `handle_full()` skips middleware and is not used.)
+- **Feedback from the same frames clients get.** A *virtual session* registered with `ControlServer` receives
+  exactly the frames a WebSocket session receives (`playback_snapshot`, `meters`, `cue_state`, `doc_patch`),
+  with the same masking and auth re-checks, without a socket (D-17). The plugin's state model turns them into
+  per-address values, the way the Companion module does.
+- **Isolation by construction.** The plugin's CMake target may not include `liveplay/core/*` or
+  `liveplay/audio/*`; it sees only the `ApiClient` interface. A future out-of-process build (sidecar) can supply a
+  network `ApiClient` without changing plugin code.
+
+### Core changes this requires
+
+| Change | Why |
+|---|---|
+| Service-plugin interface, registry and start/stop in `main.cpp` | No lifecycle exists for long-running plugins |
+| `ApiClient` (loopback REST + virtual session) | The plugin's only window onto LivePlay |
+| Virtual sessions in `ControlServer` | Frames without a socket; callback only enqueues (it runs under `ws_mutex`) |
+| WS command entry without a `crow::websocket::connection` | `set_next_item` etc. exist only as WS commands |
+| An in-memory **service principal** in `UserStore` (API-token kind, never persisted) | The plugin authenticates as an automation credential |
+| `ServerConfig`: a structured kind and live-apply for the `osc` object | Today every field is restart-only and scalar (D-20) |
+| Settings > OSC pane (server tier, admin) | Ports, allow-list, destinations, status |
+| `POST /api/buses/<id>/send` (live, unsaved, like `/pan`) | Send faders must be heard while they move; today only a saving `PATCH` of the whole `sends` list exists (D-23) |
+| A **bus `number`** saved in the show, shown on the strip, exposed and editable through REST | Stable numeric addresses for buses (D-26) |
+
+No change to the audio engine or the render thread. The project file gains one **additive** field (`number` on
+each ordinary bus, D-26); LivePlay 2.6 ignores it.
+
+## Prior art and what was adopted
+
+Verified against vendor documents on 2026-11-30 (details and sources: `_discovery-notes.md` §6c).
+
+| Convention | Source | Adopted as |
+|---|---|---|
+| Read a value by sending its address with no arguments | QLab, X32 | All state leaves (D-07) |
+| Value comes back on the same address | X32, Resolume | Feedback for every leaf, so TouchOSC widgets follow (D-07) |
+| `/reply/<address>` + JSON `{address, status, data}` | QLab | Structured reads, tunnel results and errors (D-07) |
+| `/cue/{number}` and `/cue_id/{id}` split; `selected` shortcut | QLab | `/liveplay/cue/<n.n>/…`, `/liveplay/cue_id/<uuid>/…` (D-06) |
+| `/toggle`, `/+ delta`, `/- delta` | QLab | Booleans and gains |
+| Namespace root, separate output root | Eos (`/eos/…`, `/eos/out/…`) | Root adopted; output root rejected for same-address feedback (D-05) |
+| `/eos/ping` → `/eos/out/ping` echoing args | Eos | `/liveplay/ping` → `/liveplay/pong` |
+| Button edge: 1.0 = press, 0.0 = release | Eos, grandMA3 | Trigger rule: fire on press, ignore release (D-22) |
+| Subscription lease, renew or lose it | X32 (`/subscribe`, 10 s) | UDP lease, 30 s, renewed by any message (D-09) |
+| Idle UDP timeout, any message keeps alive; TCP no timeout | QLab (61 s) | Same idea (D-09) |
+| Push to configured destinations, per-destination enable | grandMA3, disguise, Resolume | Broadcast-all (D-11) |
+| Output queued and sent once per frame | disguise | Per-client coalescing and flush (D-10) |
+| Keyed string argument changes meaning (`"a" 320`) | Resolume | Keyed parameters on triggers (`,sf fade 2.5`) (D-22) |
+| Optional prefix filtering | grandMA3 | Rejected: one fixed root (D-05) |
+| Normalized 0..1 faders | X32, Resolume, TouchOSC | Parallel `/fader` on the desktop's own travel (D-08) |
+| Little-endian floats inside OSC blobs | X32 meters | **Rejected**: every value big-endian, per the spec |
+| Passcode with View/Control levels | QLab | Rejected for API tokens + allow-list roles (D-13) |
+| OSC 1.1 SLIP for TCP; 1.0 length-prefix | OSC 1.1, QLab; Eos default | Both, detected per connection (D-04) |
+| OSC 1.1 `//` multi-level wildcard; `T F N I t` required | OSC 1.1 | Supported (D-12) |
+
+## Transport and connections
+
+| | |
+|---|---|
+| Port | **4482**, UDP and TCP, beside 4480 (HTTP/WS) and 4481 (discovery). User-definable (D-18). |
+| Interface | The server's `--bind` address by default; user-definable. |
+| UDP | One message or bundle per datagram. A UDP client is identified by source `ip:port`. |
+| TCP | Framing detected from the first byte: `0xC0` → SLIP double-END (OSC 1.1), `0x00` → int32 length prefix (OSC 1.0). One client per connection. Use TCP for large replies (cue lists, the tunnel). |
+| Replies (UDP) | To the packet's source `ip:port`, unless the client sets `/liveplay/replyPort ,i <port>`. |
+| Replies (TCP) | On the same connection. |
+| Broadcast-all | To each configured `host:port` (unicast or a broadcast address), UDP. |
+| Default | **Off.** An administrator enables OSC in Settings > OSC. |
+
+## Address space
+
+### Principles
+
+1. Everything is under **`/liveplay/`** (D-05). No version in the address; compatibility is additive.
+2. **Nouns are state, verbs are actions.** `/liveplay/bus/master/gain` is a value; `/liveplay/cue/2.35/play` is an
+   action.
+3. **State leaves:** no arguments reads; one argument writes; the value always comes back on the same address.
+4. **Triggers** (actions) fire on no argument, `I`, `T`, or a non-zero number; a lone `0`/`F` is a button release
+   and is ignored (D-22). Parameters are keyed strings: `/liveplay/stop_all ,sf fade 2.5`.
+5. **Units are the API's**: dB, seconds, Hz, ms only where the API uses ms for DSP time constants. A parallel
+   `/fader` leaf takes 0..1 on the desktop fader's travel (D-08).
+6. **Item numbers are what the operator reads on screen**, dotted: `2,35` on screen is `/liveplay/cue/2.35/…`
+   (D-06). Address parts never contain `,` (forbidden by OSC 1.0).
+7. **One spelling per thing per addressing scheme**, so the parity check can verify it. The schemes are fixed and
+   few: on-screen numbers, ids (`cue_id`, `bus_id`), raw cart slots, and role/shortcut words. No other aliases,
+   except where the API itself has two routes for one thing.
+
+### Identifiers
+
+| Placeholder | Meaning |
+|---|---|
+| `<cue>` | `<n.n…>` on-screen index path (honours the show's `indexDisplayStart`), or `selected`, `next` (Up Next, armed or derived), `current` (most recently fired cue still sounding, as Stop Current uses) |
+| `/liveplay/cue_id/<uuid>/…` | Every `/liveplay/cue/<cue>/…` address, by item uuid |
+| Cart forms | `/liveplay/cart/<p.c>/…` (page and cart as the wall shows them, 1-based); `/liveplay/cart/page/<p>/<c>/…` (same, fixed depth, so `/liveplay/cart/page/2/*/stop` stops page 2); `/liveplay/cart/slot/<n>/…` (the API's raw slot 0..6399, stable across page reorders). A bare `/liveplay/cart/<n>` is an error that names the three forms (D-24) |
+| `<bus>` | The bus **number** (`1`, `2`, …; D-26), or `master` / `preview`, which always mean the buses **holding those roles** (roles can move) |
+| `/liveplay/bus_id/<id>/…` | Every `/liveplay/bus/<bus>/…` address, by bus id (for software clients) |
+| `<band>`, `<n>` (outputs) | EQ band 1..32 and master output channel, 1-based as on screen (D-25) |
+
+### Representative map
+
+Not every address; the full list is the parity matrix in the dev guide.
+
+**System and session**
+
+| Address | Args | Notes |
+|---|---|---|
+| `/liveplay/ping` | any | → `/liveplay/pong` with the same args |
+| `/liveplay/version` | — | `,s` |
+| `/liveplay/connect` | `,s` API token | Required when LivePlay login is on (D-13) → reply `ok` / `denied` |
+| `/liveplay/disconnect` | — | Drops subscriptions and identity |
+| `/liveplay/subscribe` | `,s` pattern [`,i` hz] | Snapshot of every match, then changes (D-10) |
+| `/liveplay/unsubscribe` | [`,s` pattern] | No argument: all |
+| `/liveplay/replyPort` | `,i` port | UDP replies and pushes to this port |
+| `/liveplay/alwaysReply` | `,i` 0/1 | `ok` replies too (D-19) |
+| `/liveplay/api` | `,ss[s]` method path [json] | JSON tunnel to the REST API (D-03) |
+| `/liveplay/state` | — | `/liveplay/reply/state` JSON (the control-surface summary) |
+
+**Transport**
+
+| Address | Args | Notes |
+|---|---|---|
+| `/liveplay/go` | trigger | GO (armed, else derived next) |
+| `/liveplay/stop_all` | trigger, keyed `fade` | `/liveplay/stop_all/cut` cuts |
+| `/liveplay/stop_current` | trigger, keyed `fade` | |
+| `/liveplay/panic` | trigger | |
+| `/liveplay/pause_toggle` | trigger | |
+| `/liveplay/select/next`, `/previous` | trigger | `/liveplay/select/step ,i delta` |
+| `/liveplay/next/{id,number,name,source}` | read | Up Next; `/liveplay/next/clear` trigger |
+| `/liveplay/selection/{id,number,name}` | read | `/liveplay/selection/clear` trigger |
+| `/liveplay/advance/{pending,from,due}` | read | Sequencer waiting between cues |
+| `/liveplay/showmode` | `,i` | `/toggle` |
+
+**Cues** (`/liveplay/cue/<cue>/…`, mirrored under `/liveplay/cue_id/<uuid>/…`)
+
+| Address | Args | Notes |
+|---|---|---|
+| `…/play`, `…/pause`, `…/resume`, `…/arm`, `…/select`, `…/preview` | trigger | `play` follows trigger behaviour (groups, toggles) |
+| `…/stop` | trigger, keyed `fade` | `…/stop/cut` |
+| `…/seek` | `,f` s | Value address: `0` is a valid position |
+| `…/name`, `…/color` | `,s` | Writable |
+| `…/volume` | `,f` dB | Saved item volume (stored linear) |
+| `…/gain` | `,f` dB | Live level of the playing cue, not saved |
+| `…/transport` | read `,s` | `stopped` `playing` `fading_in` `fading_out` `paused` |
+| `…/playing`, `…/paused`, `…/armed`, `…/selected` | read `,i` | 0/1 for LEDs |
+| `…/elapsed`, `…/remaining`, `…/duration` | read `,f` s | Time class (D-10) |
+| `…/elapsed/text`, `…/remaining/text` | read `,s` | `"01:23.4"` / `"-01:23.4"`; `h:mm:ss` from an hour; sent only when the text changes (D-27) |
+| `…/progress` | read `,f` | 0..1 |
+| `…/number`, `…/id`, `…/type` | read `,s` | |
+| `/liveplay/cuelist` | — | `/liveplay/reply/cuelist` JSON; `/liveplay/cuelist/changed` is pushed on edits |
+
+**Carts** (any of the three cart forms): the cue leaves above, plus `…/bind ,s <cue number or uuid>` and
+`…/clear`; `/liveplay/cart/pages` JSON. Examples: `/liveplay/cart/2.5/play`, `/liveplay/cart/page/2/5/play`,
+`/liveplay/cart/slot/68/play` (the same cart when page 2's block starts at 64).
+
+**Master and preview**
+
+| Address | Args | Notes |
+|---|---|---|
+| `/liveplay/master/gain` | `,f` dB | `/gain/+`, `/gain/-` deltas |
+| `/liveplay/master/fader` | `,f` 0..1 | |
+| `/liveplay/master/limiter` | `,i` | `/toggle` |
+| `/liveplay/master/ceiling` | `,f` dB | |
+| `/liveplay/master/channel/<n>/trim` | `,f` dB | Hardware output trim, output 1 = API channel 0 (D-25) |
+| `/liveplay/preview/{active,id,number}` | read | `/liveplay/preview/stop`, `/liveplay/preview/mono ,i` |
+
+**Buses** (`/liveplay/bus/<bus>/…`: `/liveplay/bus/3/gain`, `/liveplay/bus/master/mute`; mirrored under
+`/liveplay/bus_id/<id>/…`)
+
+| Address | Args | Notes |
+|---|---|---|
+| `…/number` | `,i` | Writable (renumber; must be unique) |
+| `…/gain`, `…/fader` | `,f` dB / 0..1 | Live while moving, saved when still (D-15) |
+| `…/mute`, `…/pfl` | `,i` | `/toggle`; `/liveplay/pfl/clear` |
+| `…/pan` | `,f` −1..1 | |
+| `…/name`, `…/color` | `,s` | |
+| `…/output/type`, `…/output/target` | `,s` | `bus` / `output` / `none` |
+| `…/send/<dest>/level`, `…/fader`, `…/tap` | `,f` dB / 0..1 / `,s` pre/post | `<dest>` is a bus number or `master`/`preview`; live while moving via the new send route (D-23) |
+| `…/dsp/eq/enabled`, `…/dsp/eq/<band>/{on,freq,gain,q,type,slope}` | per field | |
+| `…/dsp/hpf/{freq,q}`, `…/dsp/lpf/{freq,q}` | `,f` | |
+| `…/dsp/dynamics/enabled`, `…/dsp/gate/{on,threshold,ratio,range,attack,hold,release}` | per field | |
+| `…/dsp/comp/{on,threshold,ratio,makeup,attack,knee,release}` | per field | |
+| `…/dsp/width/{width,bassMonoHz,bassMonoQ}` | `,f` | |
+| `/liveplay/buses` | — | JSON list |
+
+**Meters** (explicit opt-in only, D-10)
+
+| Address | Args | Notes |
+|---|---|---|
+| `/liveplay/meter/bus/<bus>/{peak,rms,peak_max,true_peak,lufs_m,lufs_s,gate_gr,comp_gr,correlation}` | `,f` | dB (LUFS for loudness); `/liveplay/meter/bus/<bus>/peak/norm` 0..1 on the −60..0 scale |
+| `/liveplay/meter/bus/<bus>/lane/<n>/…` | `,f` | Per lane |
+| `/liveplay/meter/master/<n>/{peak,…,gr}` | `,f` | Master channels |
+| `/liveplay/meter/cue/<cue>/peak` | `,f` | |
+
+**Project and system**
+
+| Address | Args | Notes |
+|---|---|---|
+| `/liveplay/project/{name,open,loading,progress}` | read | |
+| `/liveplay/project/load` | `,s` path | Server path |
+| `/liveplay/project/save` | trigger or `,s` path | |
+| `/liveplay/project/close` | trigger | |
+| `/liveplay/project/setting/<key>` | value | Any registered show setting |
+| `/liveplay/tabs` | — | JSON; `/liveplay/tabs/changed` pushed |
+| `/liveplay/engine/stats` | — | JSON |
+| `/liveplay/notify/<op>` | push `,s` json | Every `doc_patch` operation, for software clients |
+
+## Semantics
+
+### Reading
+
+```
+→ /liveplay/bus/master/gain
+← /liveplay/bus/master/gain        ,f  -6.0
+
+→ /liveplay/cue/2.35/remaining
+← /liveplay/cue/2.35/remaining     ,f  83.4
+
+→ /liveplay/cuelist                                    (TCP: may be large)
+← /liveplay/reply/cuelist          ,s  {"address":"/liveplay/cuelist","status":"ok","data":[{"number":"1","id":"…","name":"Walk-in","type":"group",…}]}
+```
+
+A read of an address that matches nothing, or a cue number with no item, answers an error (below).
+
+### Writing and triggering
+
+```
+→ /liveplay/bus/3/fader            ,f  0.75            (= -6 dB on the desktop's travel)
+← /liveplay/bus/3/fader            ,f  0.75            (pushed to every subscriber of that address)
+← /liveplay/bus/3/gain             ,f  -6.0
+
+→ /liveplay/go                     ,f  1.0             (TouchOSC button press: fires)
+→ /liveplay/go                     ,f  0.0             (release: ignored)
+→ /liveplay/stop_all               ,sf fade 2.5        (keyed parameter)
+→ /liveplay/cue/*/stop                                 (pattern: stops every matching item)
+→ /liveplay/cue/*/play                                 (refused: matches more than one target, D-12)
+← /liveplay/reply/liveplay/cue/*/play ,s {"status":"error","data":{"message":"play matches 214 items; address one"}}
+```
+
+### Replies and errors (D-19)
+
+- Errors (unknown address, wrong type, refused, the API's own error) are **always** answered to allowed clients:
+  `/liveplay/reply/<original address> ,s {"address","status":"error","data":{"message"}}`. Rate-limited per
+  client; logged once per address.
+- `ok` replies are sent only after `/liveplay/alwaysReply ,i 1`, or for structured reads and the tunnel.
+- A client that isn't allowed is never answered (no reflection off spoofed UDP).
+
+### Subscriptions (D-09, D-10)
+
+```
+→ /liveplay/subscribe              ,s  /liveplay/cue/current/{name,remaining}
+← /liveplay/cue/current/name       ,s  "Act 2 music"       (snapshot of every match)
+← /liveplay/cue/current/remaining  ,f  83.4
+← /liveplay/cue/current/remaining  ,f  83.3                (time class: 10 Hz by default)
+→ /liveplay/ping                                          (any message renews the lease)
+← /liveplay/pong
+```
+
+| Class | What | Delivery |
+|---|---|---|
+| State | Everything not below | On change; latest value wins per address; flushed at most every 20 ms |
+| Time | `elapsed`, `remaining`, `progress`, `advance/due` | Default 10 Hz, at most the server's `meterHz` |
+| Meter | `/liveplay/meter/…` | **Only when the pattern names `/liveplay/meter/…`**; `*` or `//` at a higher level never selects them. Default 10 Hz, at most `meterHz` |
+
+- UDP subscriptions expire **30 s** after the client's last message of any kind; TCP ones last as long as the
+  connection. Expiry is logged.
+- Patterns use OSC 1.0 rules plus OSC 1.1 `//`. A subscription matches the *current* address space and follows
+  it: a cue added later that matches is included.
+- Caps (configurable): 32 clients, 256 patterns per client, an outbound byte budget per client. A slow TCP client
+  is disconnected rather than allowed to queue without bound; UDP never blocks.
+- Bundles: off by default; `/liveplay/bundles ,i 1` packs each flush into bundles kept under the UDP MTU.
+
+### Broadcast-all (D-11)
+
+An administrator lists destinations in Settings > OSC. Each is a subscription that never expires:
+
+| Field | Default |
+|---|---|
+| `host`, `port` | — |
+| `enabled` | true |
+| `patterns` | `["//"]` (all state and time; meters excluded unless named) |
+| `timeHz` | 4 |
+| `meterHz` | 10 (only if a pattern names meters) |
+| `booleans` | `int` (0/1) or `tf` |
+| `bundles` | false |
+
+Destinations and client subscriptions coexist: a destination that is also a subscribing client receives each
+change once.
+
+### Values (D-08)
+
+| Kind | In | Out |
+|---|---|---|
+| Level | `,f` dB (the API's unit); `/fader` `,f` 0..1 where `pos = (dB + 60) / 72` (desktop travel: linear dB −60..+12, `0` = off) | Both leaves are pushed |
+| Boolean | `T`/`F`, `i`/`f` (0 false), strings `true`/`false`/`on`/`off` | `,i` 0/1 (`T`/`F` per destination or client) |
+| Enum | `,s` value as the API spells it | `,s`, plus 0/1 leaves for states operators light up |
+| Time | `,f` seconds | `,f` seconds, plus `…/text` `,s` for label widgets (D-27) |
+| Structured | `,s` JSON (tunnel) | `,s` JSON in `/liveplay/reply/…` and `/liveplay/notify/…` |
+
+Every number on the wire is big-endian, as OSC requires, blobs included.
+
+## Security (D-13)
+
+| Situation | Who is admitted |
+|---|---|
+| OSC disabled (default) | Nobody; no socket is open |
+| OSC enabled | Only addresses in the CIDR allow-list; each entry is **Control** or **Read-only** (reads and subscriptions). An empty list admits only this computer (loopback); Settings offers the server's subnet as a one-click entry (D-29) |
+| LivePlay login off (default posture) | Allowed clients act as an operator, as REST does today |
+| LivePlay login on | A client must `/liveplay/connect ,s <API token>` first (API tokens only, not a person's session token, D-28); its commands run as that token, which LivePlay can revoke |
+
+- Whatever the login posture, the tunnel refuses every route API tokens may not reach (D-02): the plugin
+  enforces the list itself, because with login off the server's guard admits everything.
+- UDP source addresses can be spoofed; the allow-list limits who is answered, not who can send. Use TCP or a
+  closed network for anything sensitive. Tokens travel in clear, as they do over HTTP today.
+- Settings > OSC is administrator-only and honours `--lock-server-config`.
+
+## Real-time safety and performance
+
+- OSC never runs on the render thread or a device callback. Its threads: one network I/O thread, one dispatcher,
+  one flush timer.
+- The real risk is indirect: the render thread takes the engine mutex twice per block, and every control call
+  takes it too. So the plugin **coalesces input**: continuous controls (gains, faders, pan, DSP) keep only the
+  latest value per target and apply it at most every 20 ms through the strip-only live routes, then save once,
+  250 ms after the control comes to rest. That is the desktop fader's own pattern (D-15). A 1 kHz fader flood
+  costs the engine what a mouse drag costs.
+- The virtual-session callback only enqueues (it runs under `ControlServer`'s `ws_mutex`); queues are bounded
+  and drop the oldest state update, never an edge.
+- Meter values come from the broadcast loop's frame, never from the engine: engine meter reads consume peaks.
+- Measured, not assumed: the acceptance tests drive floods and read `GET /api/engine/stats`
+  (`mutexWaitUsMax`, `underruns`, `discontinuities`).
+
+## Versioning and compatibility
+
+- `/liveplay/version` reports the LivePlay version. The OSC address space follows the plugin rules in
+  `EVENT_PLUGINS.md` §8: addresses, argument types and enum spellings are never renamed or removed once released;
+  meaning changes only by adding an address.
+- Deprecated addresses keep working for at least one minor release and are listed in the release notes.
+- Unknown addresses are errors, not silently ignored, so a client learns of a typo.
+
+## Relationship to other interfaces
+
+- **REST/WebSocket** remain the primary API; OSC is built on them and cannot do more than an API token.
+- **Companion module**: unaffected. It keeps using REST/WebSocket (richer: variables, presets). Companion users
+  without the module can use Companion's generic OSC module against these addresses.
+- **Event plugins** (`osc`, `xair`): unaffected; they send OSC from cues, this receives it.
+
+## Decisions log
+
+| ID | Decision | Options considered | Rationale | Date |
+|---|---|---|---|---|
+| D-00 | Plan against `main` at `v2.6.0` (`13eca7a`); target **2.7.0** | main/2.7.0; a 2.6.x patch; another branch | 2.6.0 shipped 2026-11-28; no 2.7 branch yet; a new interface is a minor release | 2026-11-30 |
+| D-01 | **In-process service plugin** whose only handle is an `ApiClient` (no core headers) | service plugin; sidecar process; core module; extend event-plugin `Host` | Event plugins can't host it; through-the-front-door parity without shipping a second binary; a sidecar stays possible behind the same interface | 2026-11-30 |
+| D-02 | Parity = **what an API token can reach**; admin, filesystem and person-only routes excluded with reasons | API-token reach; full behind admin credential; show control only | Reuses the threat model the server already enforces (`api_token_forbidden`) | 2026-11-30 |
+| D-03 | **Curated addresses + JSON tunnel** (`/liveplay/api`); bus DSP is curated | curated + tunnel; curated for everything; curated only | Surfaces get typed addresses; the long tail stays reachable; user asked for DSP to be curated | 2026-11-30 |
+| D-04 | **UDP + TCP on one port, TCP framing detected** from the first byte | auto-detect; SLIP only; UDP only | Serves OSC 1.1/QLab (SLIP) and Eos's default (1.0 length-prefix) with no setting | 2026-11-30 |
+| D-05 | Root **`/liveplay/…` always**; no version in addresses | fixed root; configurable prefix; bare | Self-identifying on shared networks and routers; one spelling to verify | 2026-11-30 |
+| D-06 | **On-screen dotted numbers** (`/liveplay/cue/2.35/…`), `/liveplay/cue_id/<uuid>/…`, shortcuts | on-screen dotted; API zero-based dotted; path segments | Operators address what they read; one address part so patterns match any depth | 2026-11-30 |
+| D-07 | **No args reads; feedback on the same address; JSON in `/liveplay/reply/…`** for structure and errors | same address + JSON; separate output root; JSON everywhere | TouchOSC-style widgets follow; software clients still get structure | 2026-11-30 |
+| D-08 | **dB + parallel 0..1 `/fader`** on the desktop's travel; booleans out as int; enums as strings + 0/1 leaves; seconds | dB + fader; dB only; normalized only | Exact for software, natural for surfaces; matches what operators see | 2026-11-30 |
+| D-09 | **UDP lease 30 s, any message renews**; TCP = connection lifetime; ping/pong | 30 s any-message; X32 10 s explicit; no lease | Dead UDP clients clean themselves up without chatty renewals | 2026-11-30 |
+| D-10 | **Snapshot on subscribe; state / time / meter classes**; meters only when named | snapshot + classes; no snapshot; one rate | Simple clients; a wildcard can't flood a phone with meters | 2026-11-30 |
+| D-11 | **Broadcast-all is a server setting**; default all state + times at 4 Hz, no meters | server; show; both | Destinations are venue gear, like ports and security | 2026-11-30 |
+| D-12 | Patterns everywhere, but **a go/play/arm/preview/load matching more than one target is refused** | refuse multi-fire; full matching; subscriptions only | First answer was full matching; revised the same day after review: with dotted numbers `*` also matches groups and their children (double fires), and order-dependent ducking makes the result unpredictable | 2026-11-30 |
+| D-13 | **Off by default; CIDR allow-list (Control / Read-only); API token via `/liveplay/connect` when login is on** | allow-list + tokens; QLab passcode; allow-list only | One credential system; login on means login on, for OSC too | 2026-11-30 |
+| D-14 | **v1 = everything decided, meters included**, plus Settings > OSC. Later: analyser spectrum, DNS-SD, timetags, OSC clients in `/api/clients` | all; without meters; control then feedback | Feedback is the point; the meter frame already exists | 2026-11-30 |
+| D-15 | Continuous controls use the **desktop's live + settle pattern** (live strip-only route, then one save 250 ms after rest) | (from the code, not a choice) | A save per message copies the whole document and broadcasts every bus (`bus_gain`) | 2026-11-30 |
+| D-16 | **`osc.json` map + `check-osc-map.mjs` + CI job**; a server test ties the dispatch table to the map | map + check + CI; by hand; field in `reference.json` | Parity can't drift silently; CI runs no checks today | 2026-11-30 |
+| D-17 | **`ApiClient` with a virtual session** for frames; REST over loopback for commands | virtual session; loopback WS client; poll summary | No new dependency or socket; same frames and masking as any client | 2026-11-30 |
+| D-18 | **Port 4482** UDP+TCP, reply to sender, `/liveplay/replyPort`; **port, interface and reply routing user-definable** | 4482 reply-to-sender; fixed out port; QLab's ports | Free, beside LivePlay's ports; user required it to be settable | 2026-11-30 |
+| D-19 | **Errors always (to allowed clients); `ok` on request**; never answer non-allowed IPs | errors always; QLab silent; reply to everything | Typos are visible; no reflection; quiet for surfaces | 2026-11-30 |
+| D-20 | **Server tier `osc` object in `liveplay.json`, applied live**, lock honoured | live server tier; restart; plugin's own file | Adding an iPad mid-show must not restart the audio server | 2026-11-30 |
+| D-21 | **No deference to legacy or to X Air/X32**: each convention judged on fit | (user direction) | "We want this to make the most sense, not really caring for legacy" | 2026-11-30 |
+| D-22 | **Trigger rule**: fire on no-arg/`I`/`T`/non-zero, ignore lone `0`/`F`; parameters as keyed strings | (derived from Eos/grandMA3 button edges; confirmed) | TouchOSC and Eos buttons send 1 on press and 0 on release; a numeric fade argument would turn a press into a 1 s fade | 2026-11-30 |
+| D-23 | **Add a live send route** `POST /api/buses/<id>/send {id, levelDb}` (core) | live route; settle-only sends; PATCH every 20 ms | Engine already supports it (`Host::set_bus_live`); a send fader must be heard while it moves | 2026-11-30 |
+| D-24 | **Cart forms**: dotted `/liveplay/cart/<p.c>/…`, segmented `/liveplay/cart/page/<p>/<c>/…`, raw `/liveplay/cart/slot/<n>/…`; bare integer is an error | three forms; `page/<p>/cart/<c>`; `/liveplay/page/<p>/cart/<c>` | User asked for an explicit segmented form beside the dotted one; fixed depth lets `page/2/*` select a page; a bare number is ambiguous between slot and position | 2026-11-30 |
+| D-25 | **On-screen 1-based numbering** for cart page/position, EQ bands and master output channels; raw slots stay the API's | on-screen; API zero-based; mixed | Consistent with D-06 and the mixer UI (EQ bands are labelled from 1). EQ/output numbering was not contested when carts were discussed and is taken as agreed | 2026-11-30 |
+| D-26 | **Each ordinary bus gets a stable `number`** saved in the show (lowest free on creation, operator-editable, unique, shown on the strip; existing shows numbered in mixer order on first load). `master`/`preview` address the role holders; `/liveplay/bus_id/<id>` kept | stable lowest-free; stable never reused; positional | User asked for numeric bus ids with master and preview fixed; stable numbers survive reorders, so layouts don't break | 2026-11-30 |
+| D-27 | **Time text leaves** `…/elapsed/text`, `…/remaining/text` | text leaves; seconds only; current/next only | Label widgets can't format numbers | 2026-11-30 |
+| D-28 | **`/liveplay/connect` takes API tokens only** | API tokens; any session token | "Same as an API token" (D-02) holds literally | 2026-11-30 |
+| D-29 | **Empty allow-list admits loopback only**; Settings offers the server's subnet | (provisional default, accepted) | Enabling OSC never opens it to the network by accident | 2026-11-30 |
+| D-30 | **Docs in `docs/osc/`**, linked from `docs/README.md` when approved | `docs/osc/`; flat `docs/OSC_*.md` | User's requested location | 2026-11-30 |
+
+## Open questions and deferred work
+
+All design questions raised during planning (Q-1 to Q-8) are decided: D-23 to D-30. Remaining:
+
+| Item | Status |
+|---|---|
+| Bus `number` in the desktop UI: where on the strip, and whether the renumber control lives in the strip menu or the channel view | For WP4b; a UI detail, not an OSC one |
+| Analyser spectrum over OSC (`/liveplay/meter/bus/<bus>/spectrum`) | Deferred (D-14) |
+| DNS-SD advertising (`_osc._udp`, `_osc._tcp` with OSC 1.1 TXT keys) | Deferred (D-14) |
+| Timetag scheduling of bundles | Deferred; v1 runs bundles immediately, in order |
+| OSC clients listed in `GET /api/clients` | Deferred; `GET /api/osc/status` (admin) covers it for v1 |
+| Out-of-process (sidecar) build behind the same `ApiClient` | Possible later; not planned |
+| OSCQuery | Not planned |
