@@ -146,10 +146,10 @@ Verified against vendor documents on 2026-11-30 (details and sources: `_discover
 |---|---|
 | `<cue>` | `<n.n…>` on-screen index path (honours the show's `indexDisplayStart`), or `selected`, `next` (Up Next, armed or derived), `current` (most recently fired cue still sounding, as Stop Current uses) |
 | `/liveplay/cue_id/<uuid>/…` | Every `/liveplay/cue/<cue>/…` address, by item uuid |
-| Cart forms | `/liveplay/cart/<p.c>/…` (page and cart as the wall shows them, 1-based); `/liveplay/cart/page/<p>/<c>/…` (same, fixed depth, so `/liveplay/cart/page/2/*/stop` stops page 2); `/liveplay/cart/slot/<n>/…` (the API's raw slot 0..6399, stable across page reorders). A bare `/liveplay/cart/<n>` is an error that names the three forms (D-24) |
+| Cart forms | `/liveplay/cart/<p.c>/…` (page and cart as the wall shows them, 1-based); `/liveplay/cart/page/<p>/<c>/…` (same, fixed depth, so `/liveplay/cart/page/2/*/stop` stops page 2); `/liveplay/cart/slot/<slot>/…` (the API's raw slot 0..6399, stable across page reorders). A bare integer, `/liveplay/cart/5`, is an error that names the three forms (D-24) |
 | `<bus>` | The bus **number** (`1`, `2`, …; D-26), or `master` / `preview`, which always mean the buses **holding those roles** (roles can move) |
 | `/liveplay/bus_id/<id>/…` | Every `/liveplay/bus/<bus>/…` address, by bus id (for software clients) |
-| `<band>`, `<n>` (outputs) | EQ band 1..32 and master output channel, 1-based as on screen (D-25) |
+| `<band>`, `<out>`, `<lane>` | EQ band 1..32, master output channel and bus meter lane, 1-based as on screen (D-25) |
 
 ### Representative map
 
@@ -194,7 +194,7 @@ Not every address; the full list is the parity matrix in the dev guide.
 | `…/seek` | `,f` s | Value address: `0` is a valid position |
 | `…/name`, `…/color` | `,s` | Writable |
 | `…/volume` | `,f` dB | Saved item volume (stored linear) |
-| `…/gain` | `,f` dB | Live level of the playing cue, not saved |
+| `…/gain` | `,f` dB | Live level of the playing cue, not saved; write-only (nothing reports it, D-31) |
 | `…/transport` | read `,s` | `stopped` `playing` `fading_in` `fading_out` `paused` |
 | `…/playing`, `…/paused`, `…/armed`, `…/selected` | read `,i` | 0/1 for LEDs |
 | `…/elapsed`, `…/remaining`, `…/duration` | read `,f` s | Time class (D-10) |
@@ -203,8 +203,9 @@ Not every address; the full list is the parity matrix in the dev guide.
 | `…/number`, `…/id`, `…/type` | read `,s` | |
 | `/liveplay/cuelist` | — | `/liveplay/reply/cuelist` JSON; `/liveplay/cuelist/changed` is pushed on edits |
 
-**Carts** (any of the three cart forms): the cue leaves above, plus `…/bind ,s <cue number or uuid>` and
-`…/clear`; `/liveplay/cart/pages` JSON. Examples: `/liveplay/cart/2.5/play`, `/liveplay/cart/page/2/5/play`,
+**Carts** (any of the three cart forms): the cue addresses above except `arm`, `select`, `armed`, `selected` and
+`number`, which belong to the playlist (D-31). Plus `…/bind ,s <cue number or uuid>` and `…/clear`;
+`/liveplay/cart/pages` JSON. Examples: `/liveplay/cart/2.5/play`, `/liveplay/cart/page/2/5/play`,
 `/liveplay/cart/slot/68/play` (the same cart when page 2's block starts at 64).
 
 **Master and preview**
@@ -214,8 +215,8 @@ Not every address; the full list is the parity matrix in the dev guide.
 | `/liveplay/master/gain` | `,f` dB | `/gain/+`, `/gain/-` deltas |
 | `/liveplay/master/fader` | `,f` 0..1 | |
 | `/liveplay/master/limiter` | `,i` | `/toggle` |
-| `/liveplay/master/ceiling` | `,f` dB | |
-| `/liveplay/master/channel/<n>/trim` | `,f` dB | Hardware output trim, output 1 = API channel 0 (D-25) |
+| `/liveplay/master/ceiling` | `,f` dB | Write-only: the API has no read for the live ceiling (D-31) |
+| `/liveplay/master/channel/<out>/trim` | `,f` dB | Hardware output trim, output 1 = API channel 0 (D-25) |
 | `/liveplay/preview/{active,id,number}` | read | `/liveplay/preview/stop`, `/liveplay/preview/mono ,i` |
 
 **Buses** (`/liveplay/bus/<bus>/…`: `/liveplay/bus/3/gain`, `/liveplay/bus/master/mute`; mirrored under
@@ -242,8 +243,8 @@ Not every address; the full list is the parity matrix in the dev guide.
 | Address | Args | Notes |
 |---|---|---|
 | `/liveplay/meter/bus/<bus>/{peak,rms,peak_max,true_peak,lufs_m,lufs_s,gate_gr,comp_gr,correlation}` | `,f` | dB (LUFS for loudness); `/liveplay/meter/bus/<bus>/peak/norm` 0..1 on the −60..0 scale |
-| `/liveplay/meter/bus/<bus>/lane/<n>/…` | `,f` | Per lane |
-| `/liveplay/meter/master/<n>/{peak,…,gr}` | `,f` | Master channels |
+| `/liveplay/meter/bus/<bus>/lane/<lane>/{peak,rms,peak_max,true_peak,lufs_m,lufs_s}` | `,f` | Per lane |
+| `/liveplay/meter/master/<out>/{peak,rms,peak_max,true_peak,lufs_m,lufs_s,gr}` | `,f` | Master channels; `gr` is limiter gain reduction |
 | `/liveplay/meter/cue/<cue>/peak` | `,f` | |
 
 **Project and system**
@@ -252,7 +253,8 @@ Not every address; the full list is the parity matrix in the dev guide.
 |---|---|---|
 | `/liveplay/project/{name,open,loading,progress}` | read | |
 | `/liveplay/project/load` | `,s` path | Server path |
-| `/liveplay/project/save` | trigger or `,s` path | |
+| `/liveplay/project/save` | trigger | |
+| `/liveplay/project/save_as` | `,s` path | Server path (D-31) |
 | `/liveplay/project/close` | trigger | |
 | `/liveplay/project/setting/<key>` | value | Any registered show setting |
 | `/liveplay/tabs` | — | JSON; `/liveplay/tabs/changed` pushed |
@@ -426,13 +428,15 @@ Every number on the wire is big-endian, as OSC requires, blobs included.
 | D-21 | **No deference to legacy or to X Air/X32**: each convention judged on fit | (user direction) | "We want this to make the most sense, not really caring for legacy" | 2026-11-30 |
 | D-22 | **Trigger rule**: fire on no-arg/`I`/`T`/non-zero, ignore lone `0`/`F`; parameters as keyed strings | (derived from Eos/grandMA3 button edges; confirmed) | TouchOSC and Eos buttons send 1 on press and 0 on release; a numeric fade argument would turn a press into a 1 s fade | 2026-11-30 |
 | D-23 | **Add a live send route** `POST /api/buses/<id>/send {id, levelDb}` (core) | live route; settle-only sends; PATCH every 20 ms | Engine already supports it (`Host::set_bus_live`); a send fader must be heard while it moves | 2026-11-30 |
-| D-24 | **Cart forms**: dotted `/liveplay/cart/<p.c>/…`, segmented `/liveplay/cart/page/<p>/<c>/…`, raw `/liveplay/cart/slot/<n>/…`; bare integer is an error | three forms; `page/<p>/cart/<c>`; `/liveplay/page/<p>/cart/<c>` | User asked for an explicit segmented form beside the dotted one; fixed depth lets `page/2/*` select a page; a bare number is ambiguous between slot and position | 2026-11-30 |
+| D-24 | **Cart forms**: dotted `/liveplay/cart/<p.c>/…`, segmented `/liveplay/cart/page/<p>/<c>/…`, raw `/liveplay/cart/slot/<slot>/…`; bare integer is an error | three forms; `page/<p>/cart/<c>`; `/liveplay/page/<p>/cart/<c>` | User asked for an explicit segmented form beside the dotted one; fixed depth lets `page/2/*` select a page; a bare number is ambiguous between slot and position | 2026-11-30 |
 | D-25 | **On-screen 1-based numbering** for cart page/position, EQ bands and master output channels; raw slots stay the API's | on-screen; API zero-based; mixed | Consistent with D-06 and the mixer UI (EQ bands are labelled from 1). EQ/output numbering was not contested when carts were discussed and is taken as agreed | 2026-11-30 |
 | D-26 | **Each ordinary bus gets a stable `number`** saved in the show (lowest free on creation, operator-editable, unique, shown on the strip; existing shows numbered in mixer order on first load). `master`/`preview` address the role holders; `/liveplay/bus_id/<id>` kept | stable lowest-free; stable never reused; positional | User asked for numeric bus ids with master and preview fixed; stable numbers survive reorders, so layouts don't break | 2026-11-30 |
 | D-27 | **Time text leaves** `…/elapsed/text`, `…/remaining/text` | text leaves; seconds only; current/next only | Label widgets can't format numbers | 2026-11-30 |
 | D-28 | **`/liveplay/connect` takes API tokens only** | API tokens; any session token | "Same as an API token" (D-02) holds literally | 2026-11-30 |
 | D-29 | **Empty allow-list admits loopback only**; Settings offers the server's subnet | (provisional default, accepted) | Enabling OSC never opens it to the network by accident | 2026-11-30 |
 | D-30 | **Docs in `docs/osc/`**, linked from `docs/README.md` when approved | `docs/osc/`; flat `docs/OSC_*.md` | User's requested location | 2026-11-30 |
+| D-31 | **Refinements found while writing `osc.json` (WP0), for review:** `/liveplay/project/save_as ,s path` beside a plain `save` trigger; `/liveplay/master/ceiling` and `/liveplay/cue/<cue>/gain` are write-only; carts drop `arm`, `select`, `armed`, `selected`, `number`; placeholders `<slot>`, `<out>`, `<lane>` replace the shared `<n>`; analyser entries are `deferred` | as listed; keep "trigger or `,s` path"; read back the last value OSC wrote | Under the trigger rule (D-22) a string argument fires a trigger, so a path can't ride on `save`. The API has no read for the live ceiling or a playing cue's gain, and echoing OSC's own last write would show a value nobody measured. The cart wall is outside the playlist's selection and Up Next. One placeholder per meaning lets the check and the dispatcher validate each | 2026-12-01 |
+| D-32 | **No GitHub CI during the OSC work; everything is tested locally and pushed once at the end**, when the CI job is added and CI runs (amends D-16's "CI job") | local, CI at the end; CI on every WP PR | User's choice. Every check runs on the dev machine, and audio-dependent checks run better there than on CI runners. macOS is the gap: it builds first in CI at the end, so the OSC code stays portable C++/asio and Linux is checked in WSL | 2026-12-01 |
 
 ## Open questions and deferred work
 

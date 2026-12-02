@@ -65,6 +65,7 @@ The `debug` preset writes to `server/build-debug`. The root `server:configure` c
 | Audio integration | [E2E guide](../server/tests/e2e/README.md); many suites require an audio device |
 | Documentation site | `npm run generate` from `docs-site/` |
 | API inventory | `node docs-site/scripts/check-api-reference.mjs` |
+| OSC address map against the API (and its teeth-checks) | `node docs-site/scripts/check-osc-map.mjs`, `node docs-site/scripts/check-osc-map.test.mjs` |
 
 Example Windows unit test run from `server/`:
 

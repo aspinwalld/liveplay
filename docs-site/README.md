@@ -49,9 +49,11 @@ Open **http://localhost:3000/liveplay/** and **http://localhost:3000/liveplay/ap
 | `public/locales/` | Website translations, separate from client translations |
 | `public/api/index.html` | API connection guide and reference structure |
 | `public/api/reference.json` | Authoritative API contract catalog |
+| `public/api/osc.json` | OSC address map; classifies every `reference.json` entry for OSC ([guide](../docs/osc/OSC_DEV_GUIDE.md)) |
 | `public/api/reference.js` | Search, accordions, links and table rendering |
 | `public/api/reference.css` | Styles scoped to the separate API page |
 | `scripts/check-api-reference.mjs` | Read-only inventory/catalog consistency check |
+| `scripts/check-osc-map.mjs` | Read-only check of `osc.json` against the catalog and the server's access rules; `check-osc-map.test.mjs` proves it fails when it should |
 | `scripts/copy-screenshots.mjs` | Copy canonical client screenshots before dev/generation |
 | `nuxt.config.ts` | Static output and `/liveplay/` base path |
 
@@ -88,12 +90,17 @@ The API page uses ordinary HTML/CSS/JavaScript and files under `public/api/`; it
 3. Reuse a shared schema for complex objects rather than copying it into several endpoints.
 4. Include validation, actual error behavior, examples and persistence/broadcast notes.
 5. For WebSocket changes, check commands, emitted frame types and `doc_patch` operations independently.
-6. Run the inventory check and generation:
+6. Classify every new or renamed entry in `osc.json`'s `catalog`: `curated`, `tunnel`, `excluded`, `internal`,
+   `notify` or `deferred` ([OSC guide §5](../docs/osc/OSC_DEV_GUIDE.md)). An administrator-only or API-token-forbidden
+   route must be `excluded`.
+7. Run the checks and generation:
    ```sh
    node scripts/check-api-reference.mjs
+   node scripts/check-osc-map.mjs
+   node scripts/check-osc-map.test.mjs
    npm run generate
    ```
-7. Preview under `/liveplay/`; check search, deep links and mobile layout.
+8. Preview under `/liveplay/`; check search, deep links and mobile layout.
 
 Field-table rows are `[name, type, required, default, description]`. Query field names begin with `?`; path identifiers are described in endpoint notes. Simple response field tables derive from the examples; complex responses link to explicit schemas. Examples are illustrative, not recorded server responses.
 

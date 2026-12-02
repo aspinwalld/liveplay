@@ -1,6 +1,8 @@
-// Scratch generator for the OSC parity coverage matrix (planning only).
-// Usage: node gen-matrix.mjs <repo-root> > matrix.md
-// Asserts that every entry of docs-site/public/api/reference.json is classified.
+// Generator for the OSC parity coverage matrix in OSC_DEV_GUIDE.md §5.3 (a readable planning view).
+// Usage: node docs/osc/_gen-parity-matrix.mjs . > matrix.md
+// Asserts that every entry of docs-site/public/api/reference.json is classified. Since WP0 the authoritative
+// classification is docs-site/public/api/osc.json, enforced by docs-site/scripts/check-osc-map.mjs; this
+// script seeded it and is kept only to render the table.
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -8,7 +10,8 @@ const root = process.argv[2];
 const ref = JSON.parse(readFileSync(resolve(root, 'docs-site/public/api/reference.json'), 'utf8'));
 
 // class: C = curated address(es); T = tunnel only (/liveplay/api); X = excluded (reason);
-//        I = internal to the bridge (consumed, not exposed); N = generic notify forward only.
+//        I = internal to the bridge (consumed, not exposed); N = generic notify forward only;
+//        D = deferred (rendered for C entries whose rel is 'later').
 // rel:   v1 | later
 const C = (osc, args, fb, rel = 'v1') => ({ cls: 'C', osc, args, fb, rel });
 const T = (note = '', rel = 'v1') => ({ cls: 'T', osc: '`/liveplay/api`', args: '`,ss[s]` method path [json]', fb: '`/liveplay/reply/api` JSON' + (note ? `; ${note}` : ''), rel });
@@ -60,9 +63,9 @@ const map = {
   'POST /api/transport/pause_toggle': C('`/liveplay/pause_toggle`', 'trigger', 'cue leaves'),
   'GET /api/transport/pause_toggle': C('`/liveplay/pause_toggle`', 'trigger', 'same as POST'),
   'POST /api/transport/play_index': C('`/liveplay/cue/<n.n>/play`', 'trigger', 'cue leaves'),
-  'POST /api/transport/cart/<int>/play': C('`/liveplay/cart/slot/<n>/play`', 'trigger', 'cart leaves'),
-  'GET /api/transport/cart/<int>/play': C('`/liveplay/cart/slot/<n>/play`', 'trigger', 'same as POST'),
-  'POST /api/transport/cart/<int>/stop': C('`/liveplay/cart/slot/<n>/stop`; `/stop/cut`', 'trigger; keyed `,sf fade <s>`', 'cart leaves'),
+  'POST /api/transport/cart/<int>/play': C('`/liveplay/cart/slot/<slot>/play`', 'trigger', 'cart leaves'),
+  'GET /api/transport/cart/<int>/play': C('`/liveplay/cart/slot/<slot>/play`', 'trigger', 'same as POST'),
+  'POST /api/transport/cart/<int>/stop': C('`/liveplay/cart/slot/<slot>/stop`; `/stop/cut`', 'trigger; keyed `,sf fade <s>`', 'cart leaves'),
   'POST /api/transport/cart/<int>/<int>/play': C('`/liveplay/cart/{<p.c>,page/<p>/<c>}/play`', 'trigger', 'cart leaves'),
   'GET /api/transport/cart/<int>/<int>/play': C('`/liveplay/cart/{<p.c>,page/<p>/<c>}/play`', 'trigger', 'same as POST'),
   'POST /api/transport/cart/<int>/<int>/stop': C('`/liveplay/cart/{<p.c>,page/<p>/<c>}/stop`', 'trigger; keyed `,sf fade <s>`', 'cart leaves'),
@@ -73,7 +76,7 @@ const map = {
   'GET /api/project/progress': C('`/liveplay/project/progress`', 'none (read)', '`,f` 0..1 on same address'),
   'POST /api/project/load': C('`/liveplay/project/load`', '`,s` server path', '`/liveplay/reply/project/load` ok/error'),
   'POST /api/project/close': C('`/liveplay/project/close`', 'trigger', 'ok/error reply'),
-  'POST /api/project/save': C('`/liveplay/project/save`', 'trigger, or `,s` path (Save As)', 'ok/error reply'),
+  'POST /api/project/save': C('`/liveplay/project/save`; `/liveplay/project/save_as`', 'trigger; save_as `,s` path', 'ok/error reply'),
   'PUT /api/project/document': T('large: use TCP'),
   'POST /api/project/repair': T(),
   'PATCH /api/project/settings': C('`/liveplay/project/setting/<key>`', 'value of the key\'s type', 'same address (read from header)'),
@@ -90,12 +93,12 @@ const map = {
   'POST /api/project/items/<string>/pause': C('`/liveplay/cue/<cue>/pause`', 'trigger', 'cue leaves'),
   'POST /api/project/items/<string>/resume': C('`/liveplay/cue/<cue>/resume`', 'trigger', 'cue leaves'),
   'POST /api/project/items/<string>/seek': C('`/liveplay/cue/<cue>/seek`', '`,f` seconds (value address)', 'cue time leaves'),
-  'POST /api/project/cart': C('`/liveplay/cart/slot/<n>/bind`', '`,s` cue number or uuid', 'cart leaves'),
+  'POST /api/project/cart': C('`/liveplay/cart/slot/<slot>/bind`', '`,s` cue number or uuid', 'cart leaves'),
   'GET /api/cart/pages': C('`/liveplay/cart/pages`', 'none', '`/liveplay/reply/cart/pages` JSON'),
   'GET /api/project/tabs': C('`/liveplay/tabs`', 'none', '`/liveplay/reply/tabs` JSON'),
   'PUT /api/project/tabs': T(),
   'GET /api/project/cart-keys': T(), 'PUT /api/project/cart-keys': T(),
-  'DELETE /api/project/cart/<int>': C('`/liveplay/cart/slot/<n>/clear`', 'trigger', 'cart leaves'),
+  'DELETE /api/project/cart/<int>': C('`/liveplay/cart/slot/<slot>/clear`', 'trigger', 'cart leaves'),
   // ---- Audio devices and engine cues (low level)
   'GET /api/devices': T(), 'POST /api/devices/open': T(), 'POST /api/devices/close': T(),
   'GET /api/cues': T('engine-level ids'), 'POST /api/cues': T('engine-level'), 'GET /api/cues/<string>': T('engine-level'),
@@ -103,13 +106,13 @@ const map = {
   'POST /api/cues/<string>/stop': T('engine-level'), 'POST /api/cues/<string>/gain': T('engine-level; see `/liveplay/cue/<cue>/gain`'),
   'POST /api/cues/<string>/fade': T('engine-level'), 'POST /api/cues/<string>/ltc': T('engine-level'),
   // ---- Master and preview
-  'POST /api/master/ceiling': C('`/liveplay/master/ceiling`', '`,f` dB', 'same address'),
+  'POST /api/master/ceiling': C('`/liveplay/master/ceiling`', '`,f` dB', 'none: write-only, the API has no read'),
   'GET /api/master/gain': C('`/liveplay/master/gain`; `/liveplay/master/fader`', 'none (read)', '`,f` dB / `,f` 0..1'),
   'POST /api/master/gain': C('`/liveplay/master/gain`; `/gain/+`; `/gain/-`; `/liveplay/master/fader`', '`,f` dB; `,f` delta dB; `,f` 0..1', 'same addresses'),
   'GET /api/master/limiter': C('`/liveplay/master/limiter`', 'none (read)', '`,i` 0/1'),
   'POST /api/master/limiter': C('`/liveplay/master/limiter`; `/limiter/toggle`', '`,i` 0/1; trigger', 'same address'),
-  'GET /api/master/channels/<int>/gain': C('`/liveplay/master/channel/<n>/trim`', 'none (read)', '`,f` dB'),
-  'POST /api/master/channels/<int>/gain': C('`/liveplay/master/channel/<n>/trim`', '`,f` dB', 'same address'),
+  'GET /api/master/channels/<int>/gain': C('`/liveplay/master/channel/<out>/trim`', 'none (read)', '`,f` dB'),
+  'POST /api/master/channels/<int>/gain': C('`/liveplay/master/channel/<out>/trim`', '`,f` dB', 'same address'),
   'GET /api/preview': C('`/liveplay/preview/{active,id,number}`', 'none (read)', 'same address'),
   'POST /api/preview': C('`/liveplay/cue/<cue>/preview`', 'trigger; keyed `,sf from <s>`', '`/liveplay/preview/*`'),
   'DELETE /api/preview': C('`/liveplay/preview/stop`', 'trigger', '`/liveplay/preview/*`'),
@@ -153,7 +156,7 @@ const map = {
   'ws:stop_all': C('`/liveplay/stop_all`', 'trigger; keyed `,sf fade <s>`', 'none'),
   'ws:stop_current': C('`/liveplay/stop_current`', 'trigger; keyed `,sf fade <s>`', 'none'),
   'ws:go': C('`/liveplay/go`', 'trigger', 'none'),
-  'ws:gain': C('`/liveplay/cue/<cue>/gain`', '`,f` dB (live, not saved)', 'same address'),
+  'ws:gain': C('`/liveplay/cue/<cue>/gain`', '`,f` dB (live, not saved)', 'none: write-only, nothing reports it'),
   'ws:fade': T('REST equivalent `POST /api/cues/<id>/fade`', 'v1'),
   'ws:set_next_item': C('`/liveplay/cue/<cue>/arm`; `/liveplay/next/clear`', 'trigger', '`/liveplay/next/*`'),
   'ws:set_selection': C('`/liveplay/cue/<cue>/select`; `/liveplay/selection/clear`', 'trigger', '`/liveplay/selection/*`'),
@@ -182,13 +185,13 @@ const patchLeaves = {
   project_changed: '`/liveplay/project/*`, `/liveplay/cuelist/changed`; full resync of cue/cart/bus leaves',
   project_migrated: '', item_added: 'cue leaves; `/liveplay/cuelist/changed`', item_updated: 'cue leaves',
   item_removed: 'cue leaves; `/liveplay/cuelist/changed`', items_reordered: 'cue numbers; `/liveplay/cuelist/changed`',
-  cart_slot_set: '`/liveplay/cart/slot/<n>/*`', cart_slot_cleared: '`/liveplay/cart/slot/<n>/*`',
+  cart_slot_set: '`/liveplay/cart/slot/<slot>/*`', cart_slot_cleared: '`/liveplay/cart/slot/<slot>/*`',
   settings_patched: '`/liveplay/project/setting/<key>`', buses_patched: '`/liveplay/bus/<bus>/*`',
   outputs_changed: '`/liveplay/bus/<bus>/output/*` of rewired buses', bus_pfl_changed: '`/liveplay/bus/<bus>/pfl`',
   bus_pfl_cleared: '`/liveplay/bus/<bus>/pfl`', monitor_mono_changed: '`/liveplay/preview/mono`',
   preview_started: '`/liveplay/preview/*`', preview_stopped: '`/liveplay/preview/*`',
   master_gain_changed: '`/liveplay/master/{gain,fader}`', limiter_changed: '`/liveplay/master/limiter`',
-  output_channel_gain_changed: '`/liveplay/master/channel/<n>/trim`', next_item_set: '`/liveplay/next/*`, `/liveplay/cue/<cue>/armed`',
+  output_channel_gain_changed: '`/liveplay/master/channel/<out>/trim`', next_item_set: '`/liveplay/next/*`, `/liveplay/cue/<cue>/armed`',
   selection_changed: '`/liveplay/selection/*`, `/liveplay/cue/<cue>/selected`', show_mode_changed: '`/liveplay/showmode`',
   locale_changed: '`/liveplay/locale`', waveform_ready: '', waveform_failed: '',
   advance_pending: '`/liveplay/advance/{pending,from,due}`', event_fired: '', event_connections_changed: '',
@@ -231,6 +234,7 @@ const counts = {};
 let out = '';
 let group = '';
 for (const r of rows) {
+  if (r.cls === 'C' && r.rel === 'later') r.cls = 'D';   // osc.json status "deferred"
   counts[r.cls] = (counts[r.cls] ?? 0) + 1;
   if (r.group !== group) {
     group = r.group;

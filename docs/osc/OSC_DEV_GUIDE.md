@@ -70,6 +70,7 @@ server/tests/e2e/osc-*.js               integration suites (§8)
 
 docs-site/public/api/osc.json           the address map and catalog classification (§5)
 docs-site/scripts/check-osc-map.mjs     the parity check (§5)
+docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 ```
 
 ### Files that may be touched (only for the WP named)
@@ -84,7 +85,7 @@ docs-site/scripts/check-osc-map.mjs     the parity check (§5)
 | `server/include/liveplay/core/server_config.hpp`, `server/src/core/server_config.cpp` | 4 | Structured `osc` object; live apply |
 | `docs-site/public/api/reference.json` | 4 | Catalog the new routes (`check-api-reference.mjs` requires it) |
 | `client/app/components/SettingsPane*.vue`, `client/locales/*.json`, `client/tests/settings-form-placement-tests.js` | 11 | Settings > OSC |
-| `.github/workflows/*.yml` | 0 | One job running the Node checks; **ask the user first** |
+| `.github/workflows/*.yml` | 12 | One job running the Node checks, added at the end of the OSC work (D-32); **ask the user first** |
 | `docs/README.md`, `docs-site/app/data/releases.ts` | 12 | Index entry, 2.7 notes |
 
 ### Files that must not be touched
@@ -113,14 +114,18 @@ Everything here is normative. The overview gives the reasons.
 - `/liveplay/cue_id/<uuid>/…` accepts any uuid made of OSC-legal characters; others are reachable only through
   the tunnel.
 - Carts (D-24): `/liveplay/cart/<p>.<c>/…` and `/liveplay/cart/page/<p>/<c>/…` take 1-based page (tab order)
-  and position → API `/api/transport/cart/<p-1>/<c-1>/…`; `/liveplay/cart/slot/<n>/…` takes the API's raw slot
-  0..6399 unchanged. `/liveplay/cart/<n>/…` with a bare integer answers an error naming the three forms. Every
-  cart leaf exists under all three forms.
-- Buses (D-26): `/liveplay/bus/<n>/…` resolves `<n>` against each bus's saved `number`; `master` and `preview`
+  and position → API `/api/transport/cart/<p-1>/<c-1>/…`; `/liveplay/cart/slot/<slot>/…` takes the API's raw
+  slot 0..6399 unchanged. `/liveplay/cart/<integer>/…` (no dot) answers an error naming the three forms. Every
+  cart leaf exists under all three forms. Carts take the cue verbs and leaves except `arm`, `select`, `armed`,
+  `selected` and `number` (the cart wall is outside the playlist's selection and Up Next), plus `bind`, `clear`
+  (D-31).
+- Buses (D-26): `/liveplay/bus/<bus>/…` resolves a number against each bus's saved `number`; `master` and `preview`
   resolve to the bus whose `master` / `preview` flag is true (not the bus whose *id* is `"master"`; roles can
   move). `/liveplay/bus_id/<id>/…` resolves by id. In sends, `<dest>` uses the same rules.
-- EQ bands and master output channels are 1-based (D-25): band `k` → `dsp.eq[k-1]`, output `n` → API channel
-  `n-1`.
+- EQ bands, master output channels and meter lanes are 1-based (D-25): `<band>` k → `dsp.eq[k-1]`, `<out>` n →
+  API channel `n-1`, `<lane>` n → lane `n-1`.
+- Placeholder names are distinct per meaning (`<slot>`, `<out>`, `<lane>`, never a shared `<n>`); `osc.json`
+  declares each with the pattern one address part must match.
 - Numbers are always produced from current state: after a reorder, the push of `…/number` for affected cues and
   `/liveplay/cuelist/changed` tells subscribers addresses moved.
 
@@ -252,49 +257,96 @@ public:
 
 ### 5.1 `docs-site/public/api/osc.json`
 
+The address map and the catalog classification in one file. The server embeds it (WP6) and the docs site serves
+it. Edit it by hand and keep its layout: one catalog entry per line, one address field per line.
+
 ```jsonc
 {
   "version": 1,
+  "placeholders": {                  // every <name> an address may use; pattern = what one address part accepts
+    "<cue>": { "pattern": "selected|next|current|[0-9]+(\\.[0-9]+)*", "doc": "…" },
+    "<address>": { "pattern": ".+", "rest": true, "doc": "…" }   // rest: spans parts; last part only
+  },
+  "forms": {                         // mirrors: every address under a key also exists under each listed prefix
+    "/liveplay/cue/<cue>": ["/liveplay/cue_id/<uuid>"],
+    "/liveplay/cart/<p.c>": ["/liveplay/cart/page/<p>/<c>", "/liveplay/cart/slot/<slot>"]
+  },
   "catalog": {                       // EVERY key from reference.json: "METHOD /path", "ws:<type>", "frame:<type>", "patch:<op>"
     "POST /api/transport/go": { "status": "curated" },
-    "GET /api/project":       { "status": "tunnel" },
-    "GET /api/clients":       { "status": "excluded", "reason": "Administrator route; outside API-token parity (D-02)" },
-    "POST /api/buses/<string>/pan": { "status": "internal", "reason": "live path of /liveplay/bus/<bus>/pan" },
-    "patch:item_added":       { "status": "notify" }
+    "GET /api/project": { "status": "tunnel", "note": "large: use TCP" },
+    "ws:fade": { "status": "tunnel", "via": "POST /api/cues/<string>/fade" },
+    "GET /api/clients": { "status": "excluded", "reason": "Administrator route; outside API-token parity (D-02)" },
+    "POST /api/buses/<string>/pan": { "status": "internal", "reason": "Live path of /liveplay/bus/<bus>/pan while it moves (D-15)" },
+    "frame:analyser": { "status": "deferred", "reason": "…" },
+    "patch:item_added": { "status": "notify" }
   },
   "addresses": [
-    { "address": "/liveplay/bus/<bus>/gain", "kind": "leaf", "type": "f", "unit": "dB", "class": "state",
-      "writable": true, "continuous": true, "handler": "bus.gain", "since": "2.7.0",
-      "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "ws:bus_gain", "patch:buses_patched"] },
-    { "address": "/liveplay/go", "kind": "trigger", "handler": "transport.go", "since": "2.7.0",
-      "covers": ["POST /api/transport/go", "GET /api/transport/go", "ws:go"] }
+    { "address": "/liveplay/bus/<bus>/gain", "kind": "leaf", "type": "float", "unit": "dB", "class": "state",
+      "writable": true, "continuous": true, "field": "gainDb", "handler": "bus.gain",
+      "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "patch:buses_patched", "ws:bus_gain",
+                 "POST /api/mixers/<string>/gain"], "since": "2.7.0", "doc": "Live while moving, saved when still (D-15)" },
+    { "address": "/liveplay/go", "kind": "trigger", "handler": "transport.go",
+      "covers": ["POST /api/transport/go", "GET /api/transport/go", "ws:go"], "since": "2.7.0" }
   ]
 }
 ```
 
+| Catalog status | Meaning | Also needs |
+|---|---|---|
+| `curated` | Has its own addresses; at least one address covers it | — |
+| `tunnel` | Reachable only through `/liveplay/api` | `via` (an HTTP key) when the key isn't an HTTP route |
+| `excluded` | Not reachable over OSC. The excluded HTTP keys are the tunnel's deny-list (§3.5) | `reason` |
+| `internal` | Used by the plugin itself (live paths, seed frames); HTTP ones stay reachable through the tunnel | `reason` |
+| `notify` | A `doc_patch` op (or the frame) forwarded as `/liveplay/notify/<op>`; may also feed leaves | — |
+| `deferred` | Planned for a later release; nothing may cover it yet | `reason` |
+
+| Address kind | Behaviour | Fields |
+|---|---|---|
+| `leaf` | No args reads; one arg writes when `writable`; pushed to subscribers (§3.2) | `type` (`float int bool string enum any`), `class` (`state time meter`), `writable`; optional `unit`, `values` (enum), `continuous` (§3.8), `field` (the API field it reads or writes) |
+| `trigger` | §3.2 trigger rule | optional `params` {key: type}, `single` |
+| `value` | One required argument; `0` is a value; write-only | `args`; optional `unit`, `params`, `single` |
+| `query` | No args; JSON answer on `/liveplay/reply/<address>` | — |
+| `session` | This client's session: ping, connect, subscribe… | `args` |
+| `tunnel` | `/liveplay/api` | `args`, `single` |
+| `out` | Sent by LivePlay only | `args`; optional `class` when it reaches subscribers |
+
+Every address also has `handler` (`area.name`; several addresses may share one), `covers` (the catalog keys it
+uses or reports) and `since`; `doc` is optional. `args` is an OSC type-tag signature: `i f s b`, at most one
+optional `[…]` group at the end, or `any`. `single` is set on exactly the D-12 verbs (§3.3).
+
 ### 5.2 `check-osc-map.mjs` must fail when
 
 1. A `reference.json` key is missing from `osc.json.catalog`, or `catalog` has a key the reference doesn't.
-2. A `curated` key is not in any address's `covers`; an address `covers` a key that isn't `curated`/`internal`.
-3. An `excluded` or `internal` entry has no `reason`.
-4. The tunnel deny-list (the `excluded` HTTP keys) misses a path that `api_token_forbidden()` or `access_for()`
-   (Admin) lists in `control_server.cpp` (regex over the source, like `check-api-reference.mjs`).
-5. An address breaks the rules: not under `/liveplay/`, a part with a forbidden character, a duplicate.
-6. A file under `server/src/plugins/osc/` or `server/src/osc/` includes a forbidden header (§2).
+2. A `curated` or `notify` key is not in any address's `covers`; an address `covers` a key that isn't `curated`,
+   `internal` or `notify`; a `leaf`, `trigger`, `value` or `query` covers nothing.
+3. An `excluded`, `internal` or `deferred` entry has no `reason`; a non-HTTP `tunnel` entry has no `via` naming a
+   reachable HTTP key; a key other than a `doc_patch` op is `notify`.
+4. The tunnel deny-list (the `excluded` HTTP keys) misses a route that `api_token_forbidden()` or `access_for()`
+   (Admin) refuses, or one that `reference.json` marks Administrator or API token "No". The functions are read
+   from `control_server.cpp` as exact (`path == "…"`) and prefix (`path.rfind("…", 0) == 0`) rules. A condition the
+   check can't read fails the check instead of being skipped.
+5. An address breaks the rules: not under `/liveplay/`; a part with a character OSC forbids or outside
+   `A-Z a-z 0-9 _ . + -`; an undeclared or unused placeholder; after expanding `forms`, a duplicate or two
+   addresses that can match one concrete address; a field missing or unexpected for its kind; `single` missing on a
+   D-12 verb or set on anything else.
+6. A file under `server/include/liveplay/osc/`, `server/src/osc/` or `server/src/plugins/osc/` includes
+   `liveplay/core/`, `liveplay/audio/`, `liveplay/net/` or `crow` (§2).
 
-Teeth-check it: delete one catalog entry, add a fake route to a copy of the reference, add a forbidden include;
-each must fail with a message naming the entry. Then the server side: `osc.json` is embedded at build time; at
-plugin start, every address's `handler` must be registered and every registered handler must be used, else the
-plugin refuses to start and logs why (also a unit test).
+`check-osc-map.test.mjs` is the teeth-check. It breaks the real inputs in memory one way at a time, including the
+three that matter most: a deleted catalog entry, a route added to the reference and a forbidden include. It
+asserts that each run fails with a message naming the entry. Run it after the check. Then the server side:
+`osc.json` is embedded at build time; at plugin start, every address's `handler` must be registered and every
+registered handler must be used, else the plugin refuses to start and logs why (also a unit test).
 
 ### 5.3 Coverage matrix (generated)
 
-Generated from `reference.json` at `13eca7a` by `docs/osc/_gen-parity-matrix.mjs`; WP0 turns that script's map
-into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** excluded (reason given), **I** internal
-(used by the bridge, not exposed), **N** forwarded as `/liveplay/notify/<op>` (plus the curated leaves named).
+Generated from `reference.json` at `13eca7a` by `docs/osc/_gen-parity-matrix.mjs`, whose map seeded `osc.json` in
+WP0. **`osc.json` is authoritative** and the check enforces it. This table is a readable view and may lag it.
+Classes: **C** curated address, **T** tunnel only, **X** excluded (reason given), **I** internal (used by the
+bridge, not exposed), **D** deferred, **N** forwarded as `/liveplay/notify/<op>` (plus the curated leaves named).
 "trigger" means the §3.2 trigger rule. Every non-excluded HTTP route is *also* reachable through the tunnel.
 
-<!-- generated from reference.json: 207 entries; C=89 X=38 T=44 I=5 N=31 -->
+<!-- generated from reference.json: 207 entries; C=87 X=38 T=44 I=5 D=2 N=31 -->
 
 #### Server and authentication
 
@@ -358,9 +410,9 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 | `POST /api/transport/pause_toggle` | `/liveplay/pause_toggle` | trigger | cue leaves | C | v1 |
 | `GET /api/transport/pause_toggle` | `/liveplay/pause_toggle` | trigger | same as POST | C | v1 |
 | `POST /api/transport/play_index` | `/liveplay/cue/<n.n>/play` | trigger | cue leaves | C | v1 |
-| `POST /api/transport/cart/<int>/play` | `/liveplay/cart/slot/<n>/play` | trigger | cart leaves | C | v1 |
-| `GET /api/transport/cart/<int>/play` | `/liveplay/cart/slot/<n>/play` | trigger | same as POST | C | v1 |
-| `POST /api/transport/cart/<int>/stop` | `/liveplay/cart/slot/<n>/stop`; `/stop/cut` | trigger; keyed `,sf fade <s>` | cart leaves | C | v1 |
+| `POST /api/transport/cart/<int>/play` | `/liveplay/cart/slot/<slot>/play` | trigger | cart leaves | C | v1 |
+| `GET /api/transport/cart/<int>/play` | `/liveplay/cart/slot/<slot>/play` | trigger | same as POST | C | v1 |
+| `POST /api/transport/cart/<int>/stop` | `/liveplay/cart/slot/<slot>/stop`; `/stop/cut` | trigger; keyed `,sf fade <s>` | cart leaves | C | v1 |
 | `POST /api/transport/cart/<int>/<int>/play` | `/liveplay/cart/{<p.c>,page/<p>/<c>}/play` | trigger | cart leaves | C | v1 |
 | `GET /api/transport/cart/<int>/<int>/play` | `/liveplay/cart/{<p.c>,page/<p>/<c>}/play` | trigger | same as POST | C | v1 |
 | `POST /api/transport/cart/<int>/<int>/stop` | `/liveplay/cart/{<p.c>,page/<p>/<c>}/stop` | trigger; keyed `,sf fade <s>` | cart leaves | C | v1 |
@@ -375,7 +427,7 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 | `GET /api/project/progress` | `/liveplay/project/progress` | none (read) | `,f` 0..1 on same address | C | v1 |
 | `POST /api/project/load` | `/liveplay/project/load` | `,s` server path | `/liveplay/reply/project/load` ok/error | C | v1 |
 | `POST /api/project/close` | `/liveplay/project/close` | trigger | ok/error reply | C | v1 |
-| `POST /api/project/save` | `/liveplay/project/save` | trigger, or `,s` path (Save As) | ok/error reply | C | v1 |
+| `POST /api/project/save` | `/liveplay/project/save`; `/liveplay/project/save_as` | trigger; save_as `,s` path | ok/error reply | C | v1 |
 | `PUT /api/project/document` | `/liveplay/api` | `,ss[s]` method path [json] | `/liveplay/reply/api` JSON; large: use TCP | T | v1 |
 | `POST /api/project/repair` | `/liveplay/api` | `,ss[s]` method path [json] | `/liveplay/reply/api` JSON | T | v1 |
 | `PATCH /api/project/settings` | `/liveplay/project/setting/<key>` | value of the key's type | same address (read from header) | C | v1 |
@@ -396,13 +448,13 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 | `POST /api/project/items/<string>/pause` | `/liveplay/cue/<cue>/pause` | trigger | cue leaves | C | v1 |
 | `POST /api/project/items/<string>/resume` | `/liveplay/cue/<cue>/resume` | trigger | cue leaves | C | v1 |
 | `POST /api/project/items/<string>/seek` | `/liveplay/cue/<cue>/seek` | `,f` seconds (value address) | cue time leaves | C | v1 |
-| `POST /api/project/cart` | `/liveplay/cart/slot/<n>/bind` | `,s` cue number or uuid | cart leaves | C | v1 |
+| `POST /api/project/cart` | `/liveplay/cart/slot/<slot>/bind` | `,s` cue number or uuid | cart leaves | C | v1 |
 | `GET /api/cart/pages` | `/liveplay/cart/pages` | none | `/liveplay/reply/cart/pages` JSON | C | v1 |
 | `GET /api/project/tabs` | `/liveplay/tabs` | none | `/liveplay/reply/tabs` JSON | C | v1 |
 | `PUT /api/project/tabs` | `/liveplay/api` | `,ss[s]` method path [json] | `/liveplay/reply/api` JSON | T | v1 |
 | `GET /api/project/cart-keys` | `/liveplay/api` | `,ss[s]` method path [json] | `/liveplay/reply/api` JSON | T | v1 |
 | `PUT /api/project/cart-keys` | `/liveplay/api` | `,ss[s]` method path [json] | `/liveplay/reply/api` JSON | T | v1 |
-| `DELETE /api/project/cart/<int>` | `/liveplay/cart/slot/<n>/clear` | trigger | cart leaves | C | v1 |
+| `DELETE /api/project/cart/<int>` | `/liveplay/cart/slot/<slot>/clear` | trigger | cart leaves | C | v1 |
 
 #### Audio devices and engine cues
 
@@ -425,13 +477,13 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 
 | Catalog entry | OSC address(es) | Args | Reply / feedback | Class | Release |
 |---|---|---|---|---|---|
-| `POST /api/master/ceiling` | `/liveplay/master/ceiling` | `,f` dB | same address | C | v1 |
+| `POST /api/master/ceiling` | `/liveplay/master/ceiling` | `,f` dB | none: write-only, the API has no read | C | v1 |
 | `GET /api/master/gain` | `/liveplay/master/gain`; `/liveplay/master/fader` | none (read) | `,f` dB / `,f` 0..1 | C | v1 |
 | `POST /api/master/gain` | `/liveplay/master/gain`; `/gain/+`; `/gain/-`; `/liveplay/master/fader` | `,f` dB; `,f` delta dB; `,f` 0..1 | same addresses | C | v1 |
 | `GET /api/master/limiter` | `/liveplay/master/limiter` | none (read) | `,i` 0/1 | C | v1 |
 | `POST /api/master/limiter` | `/liveplay/master/limiter`; `/limiter/toggle` | `,i` 0/1; trigger | same address | C | v1 |
-| `GET /api/master/channels/<int>/gain` | `/liveplay/master/channel/<n>/trim` | none (read) | `,f` dB | C | v1 |
-| `POST /api/master/channels/<int>/gain` | `/liveplay/master/channel/<n>/trim` | `,f` dB | same address | C | v1 |
+| `GET /api/master/channels/<int>/gain` | `/liveplay/master/channel/<out>/trim` | none (read) | `,f` dB | C | v1 |
+| `POST /api/master/channels/<int>/gain` | `/liveplay/master/channel/<out>/trim` | `,f` dB | same address | C | v1 |
 | `GET /api/preview` | `/liveplay/preview/{active,id,number}` | none (read) | same address | C | v1 |
 | `POST /api/preview` | `/liveplay/cue/<cue>/preview` | trigger; keyed `,sf from <s>` | `/liveplay/preview/*` | C | v1 |
 | `DELETE /api/preview` | `/liveplay/preview/stop` | trigger | `/liveplay/preview/*` | C | v1 |
@@ -526,7 +578,7 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 | `ws:stop_all` | `/liveplay/stop_all` | trigger; keyed `,sf fade <s>` | none | C | v1 |
 | `ws:stop_current` | `/liveplay/stop_current` | trigger; keyed `,sf fade <s>` | none | C | v1 |
 | `ws:go` | `/liveplay/go` | trigger | none | C | v1 |
-| `ws:gain` | `/liveplay/cue/<cue>/gain` | `,f` dB (live, not saved) | same address | C | v1 |
+| `ws:gain` | `/liveplay/cue/<cue>/gain` | `,f` dB (live, not saved) | none: write-only, nothing reports it | C | v1 |
 | `ws:fade` | `/liveplay/api` | `,ss[s]` method path [json] | `/liveplay/reply/api` JSON; REST equivalent `POST /api/cues/<id>/fade` | T | v1 |
 | `ws:set_next_item` | `/liveplay/cue/<cue>/arm`; `/liveplay/next/clear` | trigger | `/liveplay/next/*` | C | v1 |
 | `ws:set_selection` | `/liveplay/cue/<cue>/select`; `/liveplay/selection/clear` | trigger | `/liveplay/selection/*` | C | v1 |
@@ -534,7 +586,7 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 | `ws:set_show_mode` | `/liveplay/showmode` | `,i` 0/1 | same address | C | v1 |
 | `ws:set_locale` | — | — | Per-WebSocket-connection state; no OSC meaning (display language of one window) | X | — |
 | `ws:set_meter_hz` | `/liveplay/subscribe` rate argument | `,si` pattern hz | equivalent: per-subscription rate | C | v1 |
-| `ws:set_analyser` | `/liveplay/subscribe ,s /liveplay/meter/bus/<bus>/spectrum` | `,s` | `,b` 2×96 float32 (big-endian) | C | later |
+| `ws:set_analyser` | `/liveplay/subscribe ,s /liveplay/meter/bus/<bus>/spectrum` | `,s` | `,b` 2×96 float32 (big-endian) | D | later |
 | `ws:bus_gain` | `/liveplay/bus/<bus>/gain` | `,f` dB | same address | C | v1 |
 | `ws:bus_mute` | `/liveplay/bus/<bus>/mute`; `/mute/toggle` | `,i` 0/1; trigger | same address | C | v1 |
 | `ws:bus_pfl` | `/liveplay/bus/<bus>/pfl`; `/pfl/toggle` | `,i` 0/1; trigger | same address | C | v1 |
@@ -548,7 +600,7 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 | `frame:playback_snapshot` | — | — | Seeds the bridge state model on start and after reconnect | I | v1 |
 | `frame:meters` | `/liveplay/meter/…`; cue `elapsed`/`remaining`/`progress` leaves and their `…/text` | — | meter class (explicit opt-in) and time class | C | v1 |
 | `frame:cue_state` | `/liveplay/cue/<cue>/{transport,playing,paused}` | — | state class; also `/liveplay/notify/cue_state` | C | v1 |
-| `frame:analyser` | `/liveplay/meter/bus/<bus>/spectrum` | — | `,b` blob | C | later |
+| `frame:analyser` | `/liveplay/meter/bus/<bus>/spectrum` | — | `,b` blob | D | later |
 | `frame:analyser_subscribed` | — | — | Acknowledgement consumed by the bridge | I | v1 |
 | `frame:pong` | `/liveplay/pong` | — | echo of ping args | C | v1 |
 | `frame:error` | `/liveplay/reply/<address>` | — | status error (D-19) | C | v1 |
@@ -564,8 +616,8 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 | `patch:item_updated` | `/liveplay/notify/<op>`; cue leaves | `,s` json | push to subscribers | N | v1 |
 | `patch:item_removed` | `/liveplay/notify/<op>`; cue leaves; `/liveplay/cuelist/changed` | `,s` json | push to subscribers | N | v1 |
 | `patch:items_reordered` | `/liveplay/notify/<op>`; cue numbers; `/liveplay/cuelist/changed` | `,s` json | push to subscribers | N | v1 |
-| `patch:cart_slot_set` | `/liveplay/notify/<op>`; `/liveplay/cart/slot/<n>/*` | `,s` json | push to subscribers | N | v1 |
-| `patch:cart_slot_cleared` | `/liveplay/notify/<op>`; `/liveplay/cart/slot/<n>/*` | `,s` json | push to subscribers | N | v1 |
+| `patch:cart_slot_set` | `/liveplay/notify/<op>`; `/liveplay/cart/slot/<slot>/*` | `,s` json | push to subscribers | N | v1 |
+| `patch:cart_slot_cleared` | `/liveplay/notify/<op>`; `/liveplay/cart/slot/<slot>/*` | `,s` json | push to subscribers | N | v1 |
 | `patch:settings_patched` | `/liveplay/notify/<op>`; `/liveplay/project/setting/<key>` | `,s` json | push to subscribers | N | v1 |
 | `patch:buses_patched` | `/liveplay/notify/<op>`; `/liveplay/bus/<bus>/*` | `,s` json | push to subscribers | N | v1 |
 | `patch:outputs_changed` | `/liveplay/notify/<op>`; `/liveplay/bus/<bus>/output/*` of rewired buses | `,s` json | push to subscribers | N | v1 |
@@ -576,7 +628,7 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 | `patch:preview_stopped` | `/liveplay/notify/<op>`; `/liveplay/preview/*` | `,s` json | push to subscribers | N | v1 |
 | `patch:master_gain_changed` | `/liveplay/notify/<op>`; `/liveplay/master/{gain,fader}` | `,s` json | push to subscribers | N | v1 |
 | `patch:limiter_changed` | `/liveplay/notify/<op>`; `/liveplay/master/limiter` | `,s` json | push to subscribers | N | v1 |
-| `patch:output_channel_gain_changed` | `/liveplay/notify/<op>`; `/liveplay/master/channel/<n>/trim` | `,s` json | push to subscribers | N | v1 |
+| `patch:output_channel_gain_changed` | `/liveplay/notify/<op>`; `/liveplay/master/channel/<out>/trim` | `,s` json | push to subscribers | N | v1 |
 | `patch:next_item_set` | `/liveplay/notify/<op>`; `/liveplay/next/*`, `/liveplay/cue/<cue>/armed` | `,s` json | push to subscribers | N | v1 |
 | `patch:selection_changed` | `/liveplay/notify/<op>`; `/liveplay/selection/*`, `/liveplay/cue/<cue>/selected` | `,s` json | push to subscribers | N | v1 |
 | `patch:show_mode_changed` | `/liveplay/notify/<op>`; `/liveplay/showmode` | `,s` json | push to subscribers | N | v1 |
@@ -598,13 +650,16 @@ into `osc.json`. Classes: **C** curated address, **T** tunnel only, **X** exclud
 Order matters: each WP assumes the previous ones. **Core** marks a WP that changes LivePlay itself (isolate it in
 its own commit/PR).
 
-### WP0: Parity contract and CI check (docs + scripts only)
+### WP0: Parity contract and check (docs + scripts only)
 
 - **Scope:** `osc.json` (from `_gen-parity-matrix.mjs`'s map, expanded to one `addresses[]` entry per curated
-  address in §5.3 and the overview's map, including every DSP leaf), `check-osc-map.mjs` (§5.2), a CI job running
-  `check-api-reference.mjs` and `check-osc-map.mjs` (ask before touching `.github/`), `docs/README.md` row.
-- **Accept:** both checks pass; the three teeth-checks fail as described; CI job green on a PR.
-- **Tests:** the teeth-checks, recorded in the PR description.
+  address in §5.3 and the overview's map, including every DSP leaf), `check-osc-map.mjs` (§5.2) and its
+  teeth-checks, `docs/README.md` row. No CI job yet: it moves to WP12 (D-32).
+- **Accept:** `check-api-reference.mjs`, `check-osc-map.mjs` and `check-osc-map.test.mjs` pass locally; the
+  teeth-checks fail as described.
+- **Tests:** `check-osc-map.test.mjs` (every rule).
+- **Status:** done 2026-12-01: 207 catalog entries, 192 addresses (328 with mirrored forms), 20 teeth-checks.
+  Contract refinements found while building it are D-31.
 
 ### WP1: OSC core library
 
@@ -735,7 +790,9 @@ its own commit/PR).
 
 - **Scope:** finalize `OSC_OVERVIEW.md` (drop "draft", record any changed decisions), an operator-facing
   address reference (docs-site page generated from `osc.json`), `docs/README.md`, 2.7 release notes, a sample
-  TouchOSC layout (optional).
+  TouchOSC layout (optional). Then, with the user's go-ahead, the one push of the OSC work (D-32): a CI job
+  running the three Node checks, and the existing `build-server.yml`, which builds Windows, macOS (arm64 and x64)
+  and Linux once the PR touches `server/**`. That run is the first macOS build of the OSC code.
 
 ### WP13: Flood and soak acceptance
 
@@ -818,6 +875,30 @@ error messages ("bus 'drums' not found", not "404").
 | Engine impact | `GET /api/engine/stats` before/after | WP13 |
 | Parity | `check-osc-map.mjs` (static) + `osc-parity-e2e.js` (live) | WP0, WP6, WP7 |
 
+**Everything runs locally (D-32).** There is no GitHub CI during the OSC work, and nothing is pushed until the
+end (WP12). Each WP ends by running, on the Windows dev machine:
+
+1. `node docs-site/scripts/check-api-reference.mjs`, `check-osc-map.mjs`, `check-osc-map.test.mjs`.
+2. `npm run server:build` with `-DLIVEPLAY_BUILD_TESTS=ON`, then CTest, or the test executables directly. Stop the
+   dev server first: a running exe makes the link fail with LNK1104.
+3. The WP's e2e suites against a scratch server: `--port` spare (never 4480), `--data-dir` scratch, OSC on a
+   spare port **bound to 127.0.0.1**. Binding a new executable to a LAN interface raises a Windows Firewall prompt
+   mid-test.
+4. From WP1 on: `events-e2e.js` (the `osc` event plugin must behave as before). `xair-e2e.js` needs the mixer:
+   run it when the user has it connected, else list it as not run.
+
+What local runs can't cover, and what to do about it:
+
+- **macOS** (arm64, x64): no local build. Keep the OSC code to standard C++20, asio and nlohmann/json, with no
+  platform APIs and no `#ifdef _WIN32` in protocol code. The first macOS build is CI at the end. Clang differences
+  are usually missing includes.
+- **Linux**: WSL (Ubuntu) is installed on the dev machine. Build with GCC there for the socket and framing
+  WPs (WP1, WP5), and once before WP12. The first build compiles the vcpkg dependencies from source, so it is
+  slow once.
+- **Audio-dependent assertions** (meter values in WP10, live fader levels in WP9) need a real playback device,
+  which the dev machine has and CI runners don't. Local runs are the better test here.
+- **Node 20**, which CI uses, versus the local Node 24: keep the scripts to Node 20 features.
+
 **Manual recipes**
 
 ```sh
@@ -840,8 +921,9 @@ binaries (see `docs/osc/_discovery-notes.md` and the repo's verification notes).
 
 ## 10. Definition of done (for the whole feature)
 
-- [ ] `check-api-reference.mjs` and `check-osc-map.mjs` pass in CI; every catalog entry classified; teeth-checks
-      recorded.
+- [ ] `check-api-reference.mjs`, `check-osc-map.mjs` and `check-osc-map.test.mjs` pass locally, then in the CI run
+      at the end (D-32); every catalog entry classified.
+- [ ] Built with GCC in WSL at least once before the push; CI's macOS and Linux builds green.
 - [ ] Every curated address exercised by `osc-parity-e2e.js`; every readable leaf equals REST.
 - [ ] Unit suites pass under a sanitizer; the mutation test runs clean.
 - [ ] WP13 flood acceptance met, with the teeth-check.
