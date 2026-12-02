@@ -161,6 +161,18 @@ const settings = async () => (await rest('/api/project')).body.settings ?? {};
   s = await settings();
   ok('ltcOutput can be cleared with null', s.ltcOutput === null, String(s.ltcOutput));
 
+  // ---- 8b. The OSC settings are the machine's, not the show's (OSC WP4) --
+  // They live in liveplay.json, edited through /api/server/config: a show
+  // that travels to another venue must not carry this rig's allow-list or
+  // the addresses of its iPads. As a project setting, `osc` is an unknown
+  // key like any other: dropped, never fatal, never written.
+  r = await patch({ osc: { enabled: true, allow: [{ cidr: '0.0.0.0/0', role: 'control' }] },
+                    outputTarget: 'radio' });
+  s = await settings();
+  ok('osc sent as a project setting still returns 200', r.status === 200, `status ${r.status}`);
+  ok('...and is not stored on the project', s.osc === undefined, JSON.stringify(s.osc));
+  ok('...while a real setting in the same patch landed', s.outputTarget === 'radio', String(s.outputTarget));
+
   // ---- 9. outputTargetLevels: read yes, disk no -------------------------
   // The client depends on it being present on every read, so it must keep
   // arriving. It is derived, so it must not be written into the document —
@@ -187,6 +199,9 @@ const settings = async () => (await rest('/api/project')).body.settings ?? {};
      JSON.stringify(diskSettings.outputTargetLevels ?? null));
   ok('unknown keys are NOT written to the document',
      diskSettings.notASetting === undefined && diskSettings.alsoNotOne === undefined,
+     Object.keys(diskSettings).join(','));
+  ok('the OSC settings are NOT written to the document, anywhere in it',
+     diskSettings.osc === undefined && !JSON.stringify(onDisk).includes('0.0.0.0/0'),
      Object.keys(diskSettings).join(','));
   ok('the real settings did reach the document',
      diskSettings.outputTarget === 'ebu-r128' && diskSettings.stopAllFadeMs === 0,

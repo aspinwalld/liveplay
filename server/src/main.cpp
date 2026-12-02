@@ -501,6 +501,19 @@ void apply_config_file(CliOptions& opts, const std::filesystem::path& path) {
     }
 
     if (auto v = accept("verbose")) opts.verbose = v->get<bool>();
+
+    // The OSC interface's settings (an object, applied live): nothing to put
+    // in opts, since the plugin reads the file when it starts and whenever
+    // the settings page changes it. Checked here all the same, so a bad
+    // member is reported at boot like any other bad key, by its path.
+    if (const auto it = j.find("osc"); it != j.end() && !it->is_null()) {
+        std::string why;
+        std::vector<std::string> dropped;
+        if (!core::ServerConfig::validate("osc", *it, why, &dropped))
+            Logger::warn("liveplay.json: 'osc' {} - ignoring, using the defaults", why);
+        for (const auto& d : dropped)
+            Logger::warn("liveplay.json: {} - ignoring, using the default", d);
+    }
 }
 
 // Where to read boot configuration from, and whether a person named it.
@@ -1454,13 +1467,32 @@ int server_main(int argc, char** argv) {
     // (net/api_client_local.hpp). With the login on they act as the service
     // principal "OSC", an API token that exists only in this process, and
     // only in a build that has a service plugin to use it.
+    //
+    // Their settings: the object in liveplay.json under the plugin's own id
+    // (`osc`) over the built-in defaults, read as each one starts and again
+    // whenever PATCH /api/server/config changes it, which the control server
+    // hands on at once (D-20). An empty `bind` means the server's own address.
+    // A plugin with no settings object in the schema gets {}.
+    const auto settings_for = [cfg = server_config.get(),
+                               bind = opts.bind_addr](std::string_view id) {
+        const auto* f = core::ServerConfig::find(id);
+        if (!f || f->kind != core::ServerConfig::Kind::Object) return nlohmann::json::object();
+        const nlohmann::json file = cfg->read();
+        const std::string key{id};
+        nlohmann::json s = core::ServerConfig::effective(
+            id, file.contains(key) ? file[key] : nlohmann::json(nullptr));
+        if (s.contains("bind") && s["bind"] == "") s["bind"] = bind;
+        return s;
+    };
     std::optional<net::LocalApiClient> service_api;
     plugins::ServiceRegistry services;
+    // Even with none: GET /api/osc/status then says this build has no OSC
+    // plugin. The server is reset before `services` goes, below.
+    server->set_service_plugins(services, settings_for);
     if (!plugins::builtin_service_plugins().empty()) {
         service_api.emplace(*server, *users, opts.bind_addr,
                             static_cast<std::uint16_t>(opts.port), "OSC");
-        services.start_all(*service_api,
-                           [](std::string_view) { return nlohmann::json::object(); });
+        services.start_all(*service_api, settings_for);
     }
 
     // ------------------------------------------------------------------

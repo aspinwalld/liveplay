@@ -50,6 +50,7 @@
     "PATCH /api/prefs": { "status": "excluded", "reason": "API tokens may not reach it (belongs to a person); outside parity (D-02)" },
     "GET /api/server/config": { "status": "excluded", "reason": "Administrator route; outside API-token parity (D-02); OSC settings themselves are edited in Settings > OSC" },
     "PATCH /api/server/config": { "status": "excluded", "reason": "Administrator route; outside API-token parity (D-02)" },
+    "GET /api/osc/status": { "status": "excluded", "reason": "Administrator route; outside API-token parity (D-02); the OSC interface's own status, and /api/osc/* is never tunnelled (§3.5)" },
     "GET /api/ui/showmode": { "status": "curated" },
     "POST /api/ui/showmode": { "status": "curated" },
     "GET /api/ui/locale": { "status": "curated" },

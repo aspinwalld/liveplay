@@ -1045,9 +1045,51 @@
             "min": 1,
             "max": 65535
           }
+        ],
+        "objects": [
+          {
+            "key": "osc",
+            "flag": "(no flag: an object, set in Settings > OSC)",
+            "help": "The OSC control and feedback interface. Applies without a restart.",
+            "policy": false,
+            "source": "default",
+            "stored": null,
+            "value": {
+              "enabled": false,
+              "port": 4482,
+              "bind": "",
+              "udp": true,
+              "tcp": true,
+              "allow": [],
+              "leaseSeconds": 30,
+              "maxClients": 32,
+              "maxPatternsPerClient": 256,
+              "clientBytesPerSecond": 262144,
+              "destinations": []
+            },
+            "appliesAt": "live",
+            "overridden": false,
+            "type": "object",
+            "members": [
+              {
+                "key": "enabled",
+                "type": "bool",
+                "help": "Listen for OSC. Off, no OSC socket is open.",
+                "default": false
+              },
+              {
+                "key": "port",
+                "type": "int",
+                "help": "The UDP and TCP port OSC listens on.",
+                "min": 1,
+                "max": 65535,
+                "default": 4482
+              }
+            ]
+          }
         ]
       },
-      "notes": "Example contains one of the 13 fields. source: default/file/env/cli. value is the effective boot value; stored is the current file override or null. All registered fields apply on restart.",
+      "notes": "Example contains one of the 13 fields. source: default/file/env/cli. value is the effective boot value; stored is the current file override or null. All flat fields apply on restart. objects lists the structured settings (osc) apart from fields, so a pane that renders every field as one input is unaffected. An object applies live, so its value (the stored members over the defaults) and source (file or default) are read from the file at request time. members describes each member: key, type (bool, int, text, choice, ipAddress, cidr, host, oscPatterns, list), help, min/max (a range; for list and oscPatterns the number of entries; for text the most characters), default or required: true, choices, unique, and a list's own members. The example shows two of the eleven osc members.",
       "errors": [],
       "sourceLine": 2428,
       "responseSchema": "ServerConfigRead"
@@ -1082,9 +1124,11 @@
         "restartRequired": [
           "meterHz"
         ],
-        "overriddenAtLaunch": []
+        "overriddenAtLaunch": [],
+        "appliedLive": [],
+        "notAppliedLive": {}
       },
-      "notes": "Does not restart/reconfigure the running engine. Unknown/invalid keys are reported in dropped. lockServerConfig cannot be changed here. Locked server: 403; write failure: 500.",
+      "notes": "Does not restart/reconfigure the running engine. Unknown/invalid keys are reported in dropped. lockServerConfig cannot be changed here. Locked server: 403; write failure: 500. osc is merged member by member: a null member returns to its default and osc: null clears the object. A bad member is dropped and named by its path (\"osc.allow[1].cidr (...)\"); a list (allow, destinations) is replaced whole or refused whole. A written osc is handed to the running OSC plugin at once: appliedLive lists it, or notAppliedLive says why it was not applied (this build has no OSC plugin, the plugin is not running, or it refused). It stays stored either way.",
       "errors": [
         [
           "400",
@@ -1105,6 +1149,28 @@
       ],
       "sourceLine": 2481,
       "responseSchema": "ServerConfigPatch"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/osc/status",
+      "title": "Read the OSC interface's status",
+      "category": "Server and authentication",
+      "auth": "Administrator",
+      "apiToken": "No",
+      "fields": [],
+      "request": null,
+      "response": {
+        "state": "running",
+        "error": null,
+        "enabled": true,
+        "status": {}
+      },
+      "notes": "state is the OSC service plugin's, from the registry; status is what the running plugin reports, documented with the plugin. The settings are read and written through /api/server/config (objects[], key osc). Never reachable through the OSC tunnel.",
+      "errors": [],
+      "sourceLine": 3098,
+      "responseSchema": "OscStatus"
     },
     {
       "methods": [
@@ -7356,7 +7422,7 @@
     },
     {
       "name": "ServerConfig",
-      "description": "All keys optional; null clears a file override. Read GET /api/server/config for actual boot values and ranges. Precedence: defaults < file < environment < CLI. Every registered field currently needs restart.",
+      "description": "All keys optional; null clears a file override. Read GET /api/server/config for actual boot values and ranges. Precedence: defaults < file < environment < CLI. Every flat field needs a restart; osc applies live and has no environment variable or flag.",
       "fields": [
         [
           "port",
@@ -7448,6 +7514,13 @@
           "No",
           "false",
           "Debug logging."
+        ],
+        [
+          "osc",
+          "OscSettings",
+          "No",
+          "{}",
+          "Merged member by member; a null member returns to its default. Applies live."
         ]
       ]
     },
@@ -7482,6 +7555,13 @@
           "Yes",
           "-",
           "key/flag/help/source/type/appliesAt strings; policy/overridden bools; stored/value JSON or null; numeric min/max only for numeric kinds. type=int/real/text/bool/pathList; source=default/file/env/cli."
+        ],
+        [
+          "objects",
+          "object[]",
+          "Yes",
+          "-",
+          "Structured settings (osc): the fields entry shape with type=object and appliesAt=live; value is the settings in force now, and members[] describes each member (key, type, help, min/max, default or required, choices, unique, members)."
         ]
       ]
     },
@@ -7516,6 +7596,137 @@
           "Yes",
           "-",
           "Submitted fields whose boot source is environment or CLI."
+        ],
+        [
+          "appliedLive",
+          "string[]",
+          "Yes",
+          "-",
+          "Written live settings (osc) the running plugin took."
+        ],
+        [
+          "notAppliedLive",
+          "object",
+          "Yes",
+          "-",
+          "Written live settings not applied, each with the reason; they stay stored for the plugin's next start."
+        ]
+      ]
+    },
+    {
+      "name": "OscSettings",
+      "description": "liveplay.json's osc object. Every member is optional and stored only when set; the defaults fill the rest. GET /api/server/config objects[].members carries the same ranges and help.",
+      "fields": [
+        [
+          "enabled",
+          "boolean",
+          "No",
+          "false",
+          "Listen for OSC; off, no OSC socket is open."
+        ],
+        [
+          "port",
+          "integer",
+          "No",
+          "4482",
+          "1..65535; UDP and TCP."
+        ],
+        [
+          "bind",
+          "string",
+          "No",
+          "\"\"",
+          "An IPv4 or IPv6 address (stored in canonical form), or \"\" for the server's own --bind address."
+        ],
+        [
+          "udp",
+          "boolean",
+          "No",
+          "true",
+          "Accept OSC over UDP."
+        ],
+        [
+          "tcp",
+          "boolean",
+          "No",
+          "true",
+          "Accept OSC over TCP (SLIP or length-prefixed, detected per connection)."
+        ],
+        [
+          "allow",
+          "object[]",
+          "No",
+          "[]",
+          "0..256 entries {cidr, role}, both required. cidr: an IPv4 or IPv6 network or one address, stored as a network (10.0.0.20 -> 10.0.0.20/32); address bits past the prefix are refused; unique. role: control or read. Empty: this computer only."
+        ],
+        [
+          "leaseSeconds",
+          "integer",
+          "No",
+          "30",
+          "5..600; a UDP client is forgotten this long after its last message."
+        ],
+        [
+          "maxClients",
+          "integer",
+          "No",
+          "32",
+          "1..256."
+        ],
+        [
+          "maxPatternsPerClient",
+          "integer",
+          "No",
+          "256",
+          "1..4096."
+        ],
+        [
+          "clientBytesPerSecond",
+          "integer",
+          "No",
+          "262144",
+          "16384..67108864."
+        ],
+        [
+          "destinations",
+          "object[]",
+          "No",
+          "[]",
+          "0..64 entries: name (1..64 characters, unique ignoring case; required), host (IP address or DNS name; required), port (1..65535; required), enabled (true), patterns (1..64 OSC address patterns; [\"//\"]), timeHz (1..120; 4), meterHz (1..120; 10), booleans (int or tf; int), bundles (false)."
+        ]
+      ]
+    },
+    {
+      "name": "OscStatus",
+      "description": "The OSC interface as the server sees it.",
+      "fields": [
+        [
+          "state",
+          "string",
+          "Yes",
+          "-",
+          "running, starting, failed, stopped, or absent (this build has no OSC plugin)."
+        ],
+        [
+          "error",
+          "string or null",
+          "Yes",
+          "null",
+          "Why the plugin failed or stopped, when it did."
+        ],
+        [
+          "enabled",
+          "boolean",
+          "Yes",
+          "-",
+          "osc.enabled in force."
+        ],
+        [
+          "status",
+          "object or null",
+          "Yes",
+          "null",
+          "The running plugin's own report (clients, subscriptions, counters); null otherwise."
         ]
       ]
     },

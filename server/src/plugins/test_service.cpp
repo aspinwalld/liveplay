@@ -12,6 +12,13 @@
 //   throw-start   start() throws once its thread is running, so the stop()
 //                 that follows has a thread to join
 //   throw-stop    stop() throws after joining its thread
+//   throw-apply   apply_config() refuses every change
+//
+// LIVEPLAY_TEST_SERVICE_ID gives it another id than "test". As "osc" it stands
+// in for the OSC plugin, so a suite can see the `osc` settings reach a plugin
+// at start and on every change, and GET /api/osc/status report it
+// (server/tests/e2e/server-config-e2e.js). status() answers what it was last
+// given and how many changes it took.
 //
 // LIVEPLAY_TEST_SERVICE_DIR names a folder through which a test drives the
 // plugin's ApiClient from outside (server/tests/e2e/osc-apiclient-e2e.js):
@@ -54,7 +61,8 @@ using json   = nlohmann::json;
 
 class TestService final : public ServicePlugin {
 public:
-    TestService(std::string mode, fs::path dir) : mode_(std::move(mode)), dir_(std::move(dir)) {}
+    TestService(std::string mode, fs::path dir, std::string id)
+        : mode_(std::move(mode)), dir_(std::move(dir)), id_(std::move(id)) {}
 
     // The registry always calls stop(); this only keeps a misuse from ending
     // the process with a joinable thread.
@@ -63,7 +71,7 @@ public:
         join_worker();
     }
 
-    std::string id() const override { return "test"; }
+    std::string id() const override { return id_; }
 
     void start(ApiClient& api, const nlohmann::json& config) override {
         {
@@ -87,6 +95,9 @@ public:
     }
 
     void apply_config(const nlohmann::json& config) override {
+        if (mode_ == "throw-apply")
+            throw std::runtime_error("the test service refused its settings on purpose "
+                                     "(LIVEPLAY_TEST_SERVICE=throw-apply)");
         std::lock_guard lk{mutex_};
         config_ = config;
         ++applied_;
@@ -206,6 +217,7 @@ private:
 
     const std::string       mode_;
     const fs::path          dir_;
+    const std::string       id_;
     ApiClient*              api_ = nullptr;   // set by start(), before the worker exists
     mutable std::mutex      mutex_;
     std::condition_variable wake_;
@@ -231,7 +243,9 @@ std::unique_ptr<ServicePlugin> make_test_service_plugin() {
         throw std::runtime_error("the test service could not be created on purpose "
                                  "(LIVEPLAY_TEST_SERVICE=throw-create)");
     const char* dir = std::getenv("LIVEPLAY_TEST_SERVICE_DIR");
-    return std::make_unique<TestService>(std::move(mode), dir && *dir ? fs::path{dir} : fs::path{});
+    const char* id  = std::getenv("LIVEPLAY_TEST_SERVICE_ID");
+    return std::make_unique<TestService>(std::move(mode), dir && *dir ? fs::path{dir} : fs::path{},
+                                         id && *id ? std::string{id} : std::string{"test"});
 }
 
 } // namespace liveplay::plugins

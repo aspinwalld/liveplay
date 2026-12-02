@@ -17,6 +17,7 @@
 
 #include "liveplay/net/control_server.hpp"
 #include "liveplay/logger.hpp"
+#include "liveplay/plugins/registry.hpp"
 #include "liveplay/meta/metadata.hpp"
 #include "liveplay/meta/waveform.hpp"
 #include "liveplay/util/media_names.hpp"
@@ -302,6 +303,16 @@ struct ControlServer::Impl {
             }
         }
     }
+
+    // The service plugins (set_service_plugins). Held only to copy these out:
+    // never while a plugin is called.
+    std::mutex                        services_mutex;
+    plugins::ServiceRegistry*         services = nullptr;
+    ControlServer::SettingsSource     service_settings;
+    // A PATCH of /api/server/config and the live apply that follows, one at a
+    // time: two patches must reach a plugin in the order they were written,
+    // or the plugin would run with settings the file no longer holds.
+    std::mutex                        config_write_mutex;
 
     // Async waveform-generation queue. REST handler enqueues a task and
     // returns immediately; waveform_worker() processes them one at a time and
@@ -914,6 +925,10 @@ static AuthGuard::Access access_for(std::string_view path) {
     // through /api/fs/list. --lock-server-config refuses writes even to an
     // admin, which is R3.
     if (path.rfind("/api/server", 0)  == 0) return AuthGuard::Access::Admin;
+    // The OSC interface's status (OSC WP4): which devices are connected, from
+    // where, and what they subscribe to. The venue's business, like the
+    // client list above. The settings themselves are /api/server/config.
+    if (path == "/api/osc" || path.rfind("/api/osc/", 0) == 0) return AuthGuard::Access::Admin;
 
     // Default deny. This is the load-bearing line: a route added next year is
     // covered by it without anyone having to remember, and a path matching no
@@ -2419,6 +2434,13 @@ ControlServer::CommandOutcome ControlServer::run_command(const std::string& mess
     return {200, reply};
 }
 
+void ControlServer::set_service_plugins(plugins::ServiceRegistry& registry,
+                                        SettingsSource settings_for) {
+    std::lock_guard lk{impl_->services_mutex};
+    impl_->services         = &registry;
+    impl_->service_settings = std::move(settings_for);
+}
+
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
@@ -2914,8 +2936,33 @@ void ControlServer::install_routes() {
         ([this]{
             const json stored = server_config_.read();
             json fields = json::array();
+            // Structured settings (osc) are listed apart from the flat ones:
+            // a Server pane that renders every entry of `fields` as one input,
+            // which every desktop up to 2.6 does, would otherwise draw a box
+            // that can't hold an object. Each has its own pane.
+            json objects = json::array();
             for (const auto& f : core::ServerConfig::schema()) {
                 const std::string key{f.key};
+                if (f.kind == core::ServerConfig::Kind::Object) {
+                    // Applied live, so the value in force is the file's now,
+                    // not what it was at boot, and the source with it.
+                    const json own = stored.contains(key) ? stored[key] : json(nullptr);
+                    objects.push_back(json{
+                        {"key",        key},
+                        {"flag",       std::string{f.flag}},
+                        {"help",       std::string{f.help}},
+                        {"policy",     f.policy},
+                        {"source",     own.is_null() ? "default" : "file"},
+                        {"stored",     own},
+                        {"value",      core::ServerConfig::effective(key, own)},
+                        {"appliesAt",  f.applies == core::ServerConfig::Applies::Live
+                                           ? "live" : "restart"},
+                        {"overridden", false},
+                        {"type",       std::string{core::ServerConfig::kind_name(f.kind)}},
+                        {"members",    core::ServerConfig::describe_members(f)},
+                    });
+                    continue;
+                }
                 // Absent from the sources map means nobody set it: the built-in
                 // default stands, and the file is free to claim it.
                 const std::string source =
@@ -2941,13 +2988,7 @@ void ControlServer::install_routes() {
                     // that goes nowhere.
                     {"overridden", source == "env" || source == "cli"},
                 };
-                switch (f.kind) {
-                    case core::ServerConfig::Kind::Int:      entry["type"] = "int";      break;
-                    case core::ServerConfig::Kind::Real:     entry["type"] = "real";     break;
-                    case core::ServerConfig::Kind::Text:     entry["type"] = "text";     break;
-                    case core::ServerConfig::Kind::Bool:     entry["type"] = "bool";     break;
-                    case core::ServerConfig::Kind::PathList: entry["type"] = "pathList"; break;
-                }
+                entry["type"] = std::string{core::ServerConfig::kind_name(f.kind)};
                 if (f.kind == core::ServerConfig::Kind::Int ||
                     f.kind == core::ServerConfig::Kind::Real) {
                     entry["min"] = f.min;
@@ -2960,6 +3001,7 @@ void ControlServer::install_routes() {
                 {"schemaVersion", core::kConfigSchemaVersion},
                 {"locked",        server_config_.locked()},
                 {"fields",        std::move(fields)},
+                {"objects",       std::move(objects)},
             });
         });
 
@@ -2969,9 +3011,11 @@ void ControlServer::install_routes() {
                 const auto patch = json::parse(req.body);
                 if (!patch.is_object()) return json_err(400, "expected an object");
 
+                // Held through the live apply below (config_write_mutex).
+                std::lock_guard write_lock{impl_->config_write_mutex};
                 json file;
-                std::vector<std::string> dropped;
-                const auto r = server_config_.patch(patch, &file, &dropped);
+                std::vector<std::string> dropped, written;
+                const auto r = server_config_.patch(patch, &file, &dropped, &written);
                 using R = core::ServerConfig::Result;
                 if (r == R::Locked) {
                     // 403 rather than 409: this is not a conflict to retry, it
@@ -2997,15 +3041,85 @@ void ControlServer::install_routes() {
 
                 Logger::info("Server configuration patched ({} key(s) stored, {} dropped)",
                              file.size(), dropped.size());
+
+                // A live setting reaches its plugin now, and the answer says
+                // whether it took. One that didn't (no such plugin in this
+                // build, not running, or refusing) stays stored: the plugin
+                // starts with it next time.
+                json applied = json::array(), not_applied = json::object();
+                for (const auto& k : written) {
+                    const auto* f = core::ServerConfig::find(k);
+                    if (!f || f->applies != core::ServerConfig::Applies::Live) continue;
+                    plugins::ServiceRegistry* registry = nullptr;
+                    SettingsSource settings_for;
+                    {
+                        std::lock_guard lk{impl_->services_mutex};
+                        registry     = impl_->services;
+                        settings_for = impl_->service_settings;
+                    }
+                    std::string why;
+                    if (!registry || !settings_for) {
+                        why = "the server has not started its service plugins";
+                    } else {
+                        try {
+                            why = registry->apply_config(k, settings_for(k));
+                        } catch (const std::exception& e) {
+                            why = std::string{"its settings could not be read: "} + e.what();
+                        }
+                    }
+                    if (why.empty()) {
+                        applied.push_back(k);
+                        Logger::info("Server configuration: '{}' applied without a restart", k);
+                    } else {
+                        not_applied[k] = why;
+                        Logger::warn("Server configuration: '{}' is stored but not applied: {}", k, why);
+                    }
+                }
+
                 return json_ok(json{
                     {"stored",           file},
                     {"dropped",          dropped},
                     {"restartRequired",  pending},
                     {"overriddenAtLaunch", shadowed},
+                    {"appliedLive",      applied},
+                    {"notAppliedLive",   not_applied},
                 });
             } catch (const std::exception& e) {
                 return json_err(400, e.what());
             }
+        });
+
+    // ---- The OSC interface's status (OSC WP4; administrators, see access_for) ----
+    //
+    // `state` is the plugin's, from the registry: running, starting, failed
+    // (`error` says why), stopped, or absent when this build has no OSC
+    // plugin. `enabled` is the setting in force. `status` is the plugin's own
+    // report while it runs (clients, subscriptions, counters), otherwise null.
+    CROW_ROUTE(app, "/api/osc/status").methods(crow::HTTPMethod::Get)
+        ([this]{
+            plugins::ServiceRegistry* registry = nullptr;
+            {
+                std::lock_guard lk{impl_->services_mutex};
+                registry = impl_->services;
+            }
+            const json stored = server_config_.read();
+            const json osc = core::ServerConfig::effective(
+                "osc", stored.contains("osc") ? stored["osc"] : json(nullptr));
+            json out{
+                {"state",   "absent"},
+                {"error",   nullptr},
+                {"enabled", osc.value("enabled", false)},
+                {"status",  nullptr},
+            };
+            if (registry) {
+                for (const auto& info : registry->list()) {
+                    if (info.id != "osc") continue;
+                    out["state"] = std::string{plugins::ServiceRegistry::state_name(info.state)};
+                    if (!info.error.empty()) out["error"] = info.error;
+                }
+                if (auto s = registry->status("osc")) out["status"] = std::move(*s);
+            }
+            return json_ok(out);
         });
 
     // ---- Accounts (Server tier — administrators only) ----

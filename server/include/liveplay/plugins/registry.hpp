@@ -33,7 +33,9 @@ const std::vector<ServicePluginFactory>& builtin_service_plugins();
 // Built only with -DLIVEPLAY_TEST_SERVICE_PLUGIN=ON (src/plugins/test_service.cpp):
 // a plugin with a worker thread and nothing else, for the suites that check
 // this framework. LIVEPLAY_TEST_SERVICE in the environment makes it fail on
-// purpose: "throw-create", "throw-start" or "throw-stop".
+// purpose: "throw-create", "throw-start", "throw-stop" or "throw-apply".
+// LIVEPLAY_TEST_SERVICE_ID gives it another id than "test" ("osc", to stand
+// in for the OSC plugin).
 std::unique_ptr<ServicePlugin> make_test_service_plugin();
 
 class ServiceRegistry {

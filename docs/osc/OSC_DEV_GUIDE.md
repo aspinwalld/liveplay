@@ -70,6 +70,7 @@ server/src/net/api_client_local.cpp     in-process ApiClient: loopback REST + vi
 server/tests/osc_*_test.cpp             CTest unit suites (codec, framing, pattern, address, coerce, subs)
 server/tests/service_registry_test.cpp  CTest unit suite for the service-plugin registry
 server/tests/service_principal_test.cpp CTest unit suite for the in-memory service principal
+server/tests/server_config_test.cpp     CTest unit suite for liveplay.json's `osc` object
 server/tests/e2e/lib/osc.js             tiny OSC encoder/decoder for Node tests (no npm dependency)
 server/tests/e2e/osc-*.js               integration suites (§8)
 server/tests/e2e/service-plugins-e2e.js the registry in a real server (needs the test-plugin build)
@@ -84,9 +85,9 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 
 | File | WP | Change |
 |---|---|---|
-| `server/CMakeLists.txt` | 1, 2, 3, 5 | New targets; embed `osc.json`; tests |
+| `server/CMakeLists.txt` | 1, 2, 3, 4, 5 | New targets; embed `osc.json`; tests |
 | `server/include/liveplay/events/osc.hpp`, `server/src/events/osc.cpp` | 1 | Become thin forwards to `liveplay/osc/codec.hpp`; event plugins must behave identically |
-| `server/src/main.cpp` | 2, 3 | Start service plugins after `ControlServer::start()`, stop them before it stops (2); hand them the real `ApiClient` (3) |
+| `server/src/main.cpp` | 2, 3, 4 | Start service plugins after `ControlServer::start()`, stop them before it stops (2); hand them the real `ApiClient` (3); their settings source, and the registry to the control server (4) |
 | `server/include/liveplay/net/control_server.hpp`, `server/src/net/control_server.cpp` | 3, 4 | Virtual sessions; WS-command entry without a socket; `GET /api/osc/status` |
 | `server/include/liveplay/core/user_store.hpp`, `server/src/core/user_store.cpp` | 3 | In-memory service principal |
 | `server/include/liveplay/core/server_config.hpp`, `server/src/core/server_config.cpp` | 4 | Structured `osc` object; live apply |
@@ -297,6 +298,21 @@ What the `ApiClient` (`net/api_client_local.hpp`, WP3) does, beyond the signatur
   (D-33). The callback runs under `ws_mutex` and may take only its own queue's lock. Destroying the handle
   removes the session; once that returns, no callback runs. Never destroy it from inside the callback or while
   holding the lock the callback takes.
+
+What a plugin's settings are (WP4), beyond the signatures:
+
+- `start()` and `apply_config()` are given the whole object in force: every member of §7 present, the stored
+  value where it is valid and the default otherwise, list entries filled in the same way, and an empty `bind`
+  replaced by the server's own `--bind` address. A plugin never needs the defaults or the file.
+- `ServerConfig` has validated every value: ranges, address syntax, unique names. Addresses arrive canonical:
+  CIDRs as networks (`10.0.0.20/32`), IPv6 in RFC 5952 form. What validation can't know (a port in use, an
+  address not on this machine, a host name that doesn't resolve) is the plugin's to find out at run time.
+- `apply_config()` is called after every PATCH that names `osc`, even when no member changed (so a save can
+  retry after a refusal). It should compare and act only on what changed: rebind only when
+  `port`/`bind`/`udp`/`tcp` changed. Throw only for settings it can't take; a refusal is reported to the admin
+  in the PATCH response (`notAppliedLive`), and the settings stay stored for the next start.
+- A run-time problem (the port is taken) belongs in `status()`, not in a throw: the settings were valid, and
+  the plugin keeps running so the admin can fix them.
 
 ## 5. Parity contract
 
@@ -794,15 +810,17 @@ its own commit/PR).
     (`LIVEPLAY_TEST_SERVICE_DIR`).
 
   Test results:
-  - `osc-apiclient-e2e.js` (52 checks) passes on Windows, in all six runs. Through a scripted cue run (play,
+  - `osc-apiclient-e2e.js` (53 checks) passes on Windows, in all six runs. Through a scripted cue run (play,
     an arm from the plugin, GO, a stop from the socket, Stop All, a natural end), the plugin's 80 frames equal
     the socket's frame for frame.
   - `service_principal_test` (32 checks) passes under MSVC `/W4` (25 runs) and under GCC 15.2 in WSL with
     ASan+UBSan and with TSan.
   - Planted bugs: 12 of 12 caught by the e2e, including the guide's own (virtual sessions sent the unmasked
     `doc_patch`); 5 of 5 by the principal test; 2 of 2 by the new registry checks. WP2's 13 still all caught.
-  - `auth-e2e.js` (110 checks), `credentials-e2e.js` (49), `client-session-e2e.js` (20), `stability-e2e.js`
-    (both builds), `events-e2e.js` (22), `service-plugins-e2e.js` and CTest (20 suites) all pass.
+  - `auth-e2e.js` (111 checks), `credentials-e2e.js` (50), `client-session-e2e.js` (21), `stability-e2e.js`
+    (both builds), `events-e2e.js` (23), `service-plugins-e2e.js` and CTest (20 suites) all pass. (Counts
+    corrected in WP4: the first result line of each log carried a byte-order mark, and a count anchored at
+    the line start missed it.)
 
   Found and fixed on the way:
   - The registry change in §4: `stop_all()` could be held off by callers for up to 55 s.
@@ -822,6 +840,44 @@ its own commit/PR).
 - **Accept:** PATCH applies without restart and `apply_config` sees it; invalid input is refused with the field
   named; lock refuses writes.
 - **Tests:** extend `server-config-e2e.js` and `settings-registry-e2e.js`.
+- **Status:** done 2026-12-02. What was built (choices for review: D-34):
+  - `ServerConfig`: `osc` as a structured setting. New kinds (object, list, choice, ipAddress, cidr, host,
+    oscPatterns) are described by the same `Field` list, so the file reader, `--help`, GET and PATCH still
+    share one schema. Addresses are parsed strictly and stored canonical; the rules are in §7.
+  - `GET /api/server/config` lists `osc` under a new `objects` array, with each member's range, default and
+    help. The PATCH response gains `appliedLive` and `notAppliedLive`.
+  - Live apply: `ControlServer::set_service_plugins`. A PATCH that writes `osc` hands the plugin its settings
+    at once, under a lock, so two patches reach it in the order they were written. `main.cpp`'s settings
+    source (stored over defaults, an empty `bind` made the server's own) feeds `start_all` as well.
+  - `GET /api/osc/status` (admin, in `access_for`), catalogued in `reference.json` (schemas `OscSettings`,
+    `OscStatus`) and `excluded` in `osc.json`.
+  - At boot, each bad `osc` member in `liveplay.json` is warned about by its path, and the server starts.
+  - The test plugin takes `LIVEPLAY_TEST_SERVICE_ID` (to play `osc`) and `LIVEPLAY_TEST_SERVICE=throw-apply`.
+
+  Test results:
+  - `server_config_test` (141 checks, new) passes under MSVC `/W4`, and under GCC 15.2 in WSL with ASan+UBSan
+    and with TSan. 15 of 15 planted bugs caught.
+  - `server-config-e2e.js` passes: 78 checks on a build without service plugins, 86 with the test plugin
+    playing `osc`. 11 of 11 planted bugs (in `control_server.cpp` and `main.cpp`) caught.
+  - `settings-registry-e2e.js` (38 checks) shows that `osc` sent as a project setting never reaches a show.
+  - The three Node checks, CTest (21 suites), `auth-e2e.js` (111), `service-plugins-e2e.js` (34),
+    `osc-apiclient-e2e.js` (53) and `stability-e2e.js` (19, both builds) pass.
+  - Every changed server file compiles under GCC 15.2 (`-fsyntax-only`, the server's own warning flags) with
+    no new warning. GCC first found 75 `-Wmissing-field-initializers` in the new schema; `Field`'s text
+    members now have defaults.
+
+  Found on the way:
+  - The WP3 e2e counts above were one short each (now corrected).
+  - Not fixed, outside this WP: GCC warns about `main.cpp`'s `--help` (`%zu` given an `unsigned long long`)
+    and two unused colour helpers. Harmless; they predate the OSC work.
+
+  Left for later WPs:
+  - WP5: once the real plugin has the id `osc`, the test plugin can't also take it (the registry refuses a
+    duplicate id). Decide then whether the plugin half of `server-config-e2e.js` drives the real plugin.
+  - WP5: `osc.port` equal to the server's own port (or 4481) is not refused; a bind failure belongs in
+    `status()`. WP5 and WP8 define `status` and document it in `reference.json` (its example is `{}`).
+  - WP11: the OSC pane renders from `objects[]` (key `osc`) and its `members`.
+  - Not verified: macOS (Clang), and the e2e suites on Linux.
 
 ### WP4b (Core): API additions: live send route and bus numbers
 
@@ -946,6 +1002,23 @@ In `liveplay.json` (server tier, sparse, written only for keys an admin set):
 
 All of it applies live (D-20). Changing `port`/`bind`/`udp`/`tcp` rebinds; existing TCP clients are closed with a
 log line; UDP clients keep their subscriptions.
+
+Ranges and rules, as `ServerConfig` enforces them (WP4; `GET /api/server/config` lists them under `objects`):
+
+| Member | Rule |
+|---|---|
+| `port` | 1..65535 |
+| `bind` | `""` or an IPv4/IPv6 address (stored canonical; no host names, no zone) |
+| `allow` | 0..256 entries; `cidr` (a network or one address, stored as a network; address bits past the prefix refused, naming the network meant; unique) and `role` (`control` or `read`) both required |
+| `leaseSeconds` | 5..600 |
+| `maxClients` | 1..256 |
+| `maxPatternsPerClient` | 1..4096 |
+| `clientBytesPerSecond` | 16384..67108864 |
+| `destinations` | 0..64 entries; `name` (1..64 characters, unique ignoring case), `host` (an IP address or a DNS name) and `port` required; `patterns` 1..64 valid OSC patterns; `timeHz`, `meterHz` 1..120 (never faster than the server's `meterHz` at run time); `booleans` `int` or `tf` |
+
+A PATCH merges `osc` member by member; a null member goes back to its default, `"osc": null` clears it all. A bad
+member is dropped and named by its path (`osc.allow[1].cidr (…)`) while the good ones land; a list is replaced
+whole, so it is refused whole. The file stays sparse: only members somebody set, and list entries as given.
 
 ## 8. Coding rules
 

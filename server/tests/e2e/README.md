@@ -49,7 +49,7 @@ These take only a port, or start a server of their own: `media-import-e2e.js <po
 | `project-folder-e2e.js` | Project folder/media resolution; creates and moves temp files |
 | `session-prefs-e2e.js` | Per-connection locale/meter settings |
 | `materialise-skip.js` | Bus materialization; `<port>` |
-| `settings-registry-e2e.js` | Settings validation; `<port>`, no audio needed |
+| `settings-registry-e2e.js` | Settings validation, and the OSC settings never landing in a show; `<port>`, no audio needed |
 | `automation-e2e.js` | Volume automation (incl. live edits and Preview from cursor), #78 duck attack/release, #85 Stop All item fades and the `stop-fade-mode` event; `<port>`, writes its own tone |
 | `events-e2e.js` | Event system (#84): OSC/HTTP delivery, marker timing, pause/resume/end, test fires, connection carry-over, customActions migration; `<port>`, no audio needed |
 | `audit-fixes-e2e.js` | The 2.6.0 RC audit's server fixes: raw-slot cart API and summary.cart, tab-scoped selection, Stop Current Cue, tab-cart runs, cart keys, legacy duck timing and version, customActions migration details, event-only settings, client views; and the RC2 audit's: GO and Up Next under both goContinuesFrom settings, a second Stop Current during a fade, a 2.5 show's carts past slot 16, an RC1 show's duck times; owns its server |
@@ -75,7 +75,7 @@ Each accepts an optional server executable path. Their default points at the Win
 | `auth-e2e.js` | Accounts, roles, tokens and restart; temporarily owns users file (`LIVEPLAY_E2E_PORT` overrides port 4573) |
 | `users-e2e.js` | Profile pictures and account export/import; runs two servers (`LIVEPLAY_E2E_PORT`, default 4491, and the next port) from a temporary copy of the binary, so it never touches the real users file |
 | `user-prefs-e2e.js` | Profiles and restart; temporarily owns users and prefs |
-| `server-config-e2e.js` | Stored/effective configuration and lock; temporarily owns configuration |
+| `server-config-e2e.js` | Stored/effective configuration and lock; the `osc` object (OSC WP4): merged by member, a bad member named by its path, a list refused whole, applied live, and `GET /api/osc/status` admin-only. `[serverExe]`; a release build checks the setting is stored and reported as not applied, a build with `-DLIVEPLAY_TEST_SERVICE_PLUGIN=ON` runs the test plugin as `osc` and checks what it is handed. Temporarily owns configuration |
 | `service-plugins-e2e.js` | Service plugins (OSC WP2): one starts after the control server and is stopped, its thread joined, before it stops; one that fails while being created, started or stopped is logged and the server runs and quits normally. `<port> <testPluginExe> [plainExe]`: the first binary must be built with `-DLIVEPLAY_TEST_SERVICE_PLUGIN=ON`, the optional second without it (checked to start no plugin). Each run uses a temporary data folder |
 | `osc-apiclient-e2e.js` | The API service plugins are given (OSC WP3), driven through the test plugin: its frames equal a WebSocket client's, frame for frame, through a scripted cue run; socketless commands; secrets masked as for an API token with the login off and on; with the login on it acts as an in-memory API token named OSC that the Server tier and the filesystem refuse, `/api/tokens` doesn't list, `users.json` doesn't hold and nobody can revoke; a client's own token per call, revoked at once. `<port> <testPluginExe>`; uses a temporary data folder |
 

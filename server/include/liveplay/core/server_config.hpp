@@ -54,6 +54,28 @@
 // it means it, and turning it off is a decision to be made at the machine. It
 // is also, on purpose, off by default — the same posture S1, S2, S3 and U3 all
 // took: the knob appears, the behaviour does not change until someone asks.
+//
+// ---------------------------------------------------------------------------
+// Structured settings, applied live (OSC, D-20)
+// ---------------------------------------------------------------------------
+// One key is an object rather than a value: `osc`, the OSC interface's
+// settings (docs/osc/OSC_DEV_GUIDE.md §7). Its members are described by the
+// same kind of Field, so the one list still feeds all four consumers, ranges
+// included. Three rules carry over from the flat keys, one level down:
+//
+//   * Sparse. Only the members somebody named are stored; the rest take the
+//     built-in default (effective()). A PATCH merges member by member, and a
+//     null member goes back to its default.
+//   * Dropped one by one. A bad member is refused and named in `dropped`
+//     ("osc.port (= 0 is outside the supported range [1, 65535])"); the good
+//     members of the same patch land. A list (osc.allow, osc.destinations) is
+//     replaced whole and refused whole: storing the list minus a bad entry
+//     would delete the entry an administrator was editing.
+//   * Locked by the same lock.
+//
+// It is the one key that applies without a restart: adding an iPad mid-show
+// must not restart the audio server. The control server hands the new object
+// to the service plugin of the same id (plugins/registry.hpp).
 // ============================================================================
 #pragma once
 
@@ -89,19 +111,42 @@ public:
     // mid-show.
     enum class Applies { Restart, Live };
 
-    enum class Kind { Int, Real, Text, Bool, PathList };
+    enum class Kind {
+        Int, Real, Text, Bool, PathList,
+        // A structured setting and its members (see the header comment):
+        Object,       // members, each optional; a PATCH merges them
+        List,         // an array of objects with `members`, min..max entries; replaced whole
+        Choice,       // one of the words in `choices`
+        IpAddress,    // an IPv4 or IPv6 address, or "" for the server's own --bind address
+        Cidr,         // an IPv4 or IPv6 network, "192.168.1.0/24"; a lone address is that address
+        Host,         // an IPv4 or IPv6 address, or a DNS name
+        OscPatterns,  // OSC address patterns, min..max of them
+    };
+    static std::string_view kind_name(Kind k);   // as GET /api/server/config spells it
 
+    // Every member an entry may leave out has a default initializer, so
+    // GCC's -Wmissing-field-initializers (on with -Wextra) stays quiet.
     struct Field {
         std::string_view key;
-        std::string_view flag;      // the equivalent command-line flag
+        std::string_view flag{};    // the equivalent command-line flag
         Kind             kind;
+        // Int, Real: the range. List, OscPatterns: how many entries. Text: a
+        // member's most characters (0 for the flat keys: no limit but sanity).
         double           min     = 0;
         double           max     = 0;
         Applies          applies = Applies::Restart;
-        std::string_view help;
+        std::string_view help{};
         // True for the two values that are security policy rather than
         // preference. The page marks them; the lock exists for them.
         bool             policy  = false;
+
+        // Structured settings only.
+        const std::vector<Field>* members = nullptr;   // Object, List: the members (of each entry)
+        // A member's built-in default, as JSON text. Empty: the member is
+        // required, which only a List entry's member may be.
+        std::string_view fallback{};
+        std::string_view choices{};   // Choice: the words, separated by '|'
+        bool             unique = false;   // a List entry's member no two entries may share (ignoring case)
     };
 
     static const std::vector<Field>& schema();
@@ -132,12 +177,35 @@ public:
     //
     // A null value REMOVES a key, which is how "stop pinning this, go back to
     // the built-in default" is said.
+    //
+    // An object key (osc) is merged member by member, and a member that fails
+    // is dropped and named with its path. `written` lists the keys the file
+    // now holds a new value for, or no longer holds.
     Result patch(const json& p, json* out_file,
-                 std::vector<std::string>* dropped = nullptr);
+                 std::vector<std::string>* dropped = nullptr,
+                 std::vector<std::string>* written = nullptr);
 
     // One value against the schema. nullopt drops it, with `why` explaining.
+    //
+    // For an object key the answer is the object's valid members (nullopt
+    // only when `v` is not an object); each member it leaves out is named in
+    // `dropped` with its path and reason. A null member is skipped: unset.
+    // Values come back normalised: a CIDR as its network ("10.0.0.20" ->
+    // "10.0.0.20/32"), an IPv6 address in its RFC 5952 form.
     static std::optional<json> validate(std::string_view key, const json& v,
-                                        std::string& why);
+                                        std::string& why,
+                                        std::vector<std::string>* dropped = nullptr);
+
+    // An object key's settings in force: every member, the stored one where
+    // it is valid and the built-in default otherwise, list entries filled in
+    // the same way. `stored` is the key's value in the file (null if absent).
+    // For any other key, `stored` itself.
+    static json effective(std::string_view key, const json& stored);
+
+    // A field's members for GET /api/server/config, so the page validates as
+    // the server does: key, type, help, range, default or "required",
+    // choices, unique, and members of their own. [] for a flat key.
+    static json describe_members(const Field& f);
 
 private:
     bool write_locked(const json& doc) const;

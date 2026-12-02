@@ -498,6 +498,22 @@ if(LIVEPLAY_BUILD_TESTS)
         target_link_libraries(liveplay-service-principal-tests PRIVATE sodium)
     endif()
     add_test(NAME service_principal COMMAND liveplay-service-principal-tests)
+
+    # liveplay.json's `osc` object (OSC WP4): each member's range and
+    # vocabulary, addresses parsed strictly and stored canonically, lists
+    # refused whole, and a PATCH merged member by member.
+    add_executable(liveplay-server-config-tests
+        tests/server_config_test.cpp
+        src/core/server_config.cpp
+        src/logger.cpp
+    )
+    target_include_directories(liveplay-server-config-tests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(liveplay-server-config-tests
+        PRIVATE liveplay-osc-core nlohmann_json::nlohmann_json Threads::Threads
+    )
+    add_test(NAME server_config COMMAND liveplay-server-config-tests)
 endif()
 
 # ---------------------------------------------------------------------------

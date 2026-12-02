@@ -109,7 +109,10 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace liveplay::plugins { class ServiceRegistry; }
 
 namespace liveplay::net {
 
@@ -199,6 +202,19 @@ public:
     };
     CommandOutcome run_command(const std::string& message, const std::string& credential,
                                const std::string& peer);
+
+    // ---- The service plugins' settings and status (OSC WP4) ---------------
+    // A setting that applies live is a service plugin's settings object,
+    // under the plugin's own id (`osc`). Once PATCH /api/server/config has
+    // written one, the plugin is handed `settings_for(id)` at once: what it
+    // would start with now, the stored object over the defaults. GET
+    // /api/osc/status reports the `osc` plugin from the same registry.
+    //
+    // main.cpp calls this before it starts the plugins, with a registry that
+    // outlives the server's routes. Until then (and in a test harness that
+    // never calls it) a live setting is stored and reported as not applied.
+    using SettingsSource = std::function<nlohmann::json(std::string_view id)>;
+    void set_service_plugins(plugins::ServiceRegistry& registry, SettingsSource settings_for);
 
 private:
     audio::AudioEngine& engine_;
