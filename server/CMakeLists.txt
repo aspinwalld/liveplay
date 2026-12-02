@@ -131,6 +131,18 @@ elseif(WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
+# OSC core library: packets and bundles, stream framing, address patterns.
+# Standard library only, so the event plugins, the OSC control interface and
+# the tests share one implementation (docs/osc/OSC_DEV_GUIDE.md, WP1).
+# ---------------------------------------------------------------------------
+add_library(liveplay-osc-core STATIC
+    src/osc/codec.cpp
+    src/osc/framing.cpp
+    src/osc/pattern.cpp
+)
+target_include_directories(liveplay-osc-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+# ---------------------------------------------------------------------------
 # Server executable
 # ---------------------------------------------------------------------------
 if(WIN32)
@@ -199,7 +211,6 @@ add_executable(liveplay-server
     src/events/dispatcher.cpp
     src/events/builtin_plugins.cpp
     src/events/helpers.cpp
-    src/events/osc.cpp
     src/events/plugins/osc.cpp
     src/events/plugins/midi.cpp
     src/events/plugins/http.cpp
@@ -218,6 +229,7 @@ target_link_libraries(liveplay-server
         nlohmann_json::nlohmann_json
         Crow::Crow
         liveplay_miniaudio
+        liveplay-osc-core
         miniz::miniz
         RtMidi::rtmidi
         httplib::httplib
@@ -421,6 +433,16 @@ if(LIVEPLAY_BUILD_TESTS)
         PRIVATE liveplay_miniaudio Threads::Threads
     )
     add_test(NAME waveform COMMAND liveplay-waveform-tests)
+
+    # OSC core library (OSC WP1): the codec against the OSC 1.0 spec's own
+    # examples and a malformed corpus, stream framing split at every byte,
+    # pattern matching against a brute-force reference, and 100 000 mutated
+    # packets that must decode or be refused without reading past the buffer.
+    foreach(_osc_test codec framing pattern mutation)
+        add_executable(liveplay-osc-${_osc_test}-tests tests/osc_${_osc_test}_test.cpp)
+        target_link_libraries(liveplay-osc-${_osc_test}-tests PRIVATE liveplay-osc-core)
+        add_test(NAME osc_${_osc_test} COMMAND liveplay-osc-${_osc_test}-tests)
+    endforeach()
 endif()
 
 # ---------------------------------------------------------------------------

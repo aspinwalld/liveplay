@@ -266,7 +266,7 @@ ramps_.start(key, from, to, seconds, [=](double v) { send(v); });
 
 ### OSC codec (`liveplay/events/osc.hpp`)
 
-`osc::encode(Message)` and `osc::decode(bytes, size)` for OSC 1.0 messages (`i f s b T F N`). A message with no arguments still carries the `,` type tag, which is how most devices are asked for a value. The transport is yours; asio comes with Crow.
+`osc::encode(Message)` and `osc::decode(bytes, size)` for OSC messages: `i f s b T F N`, plus the OSC 1.1 types `h t d S c r m I` when decoding. Bundles are refused. It forwards to `liveplay/osc/codec.hpp`, the codec the OSC control interface also uses. A message with no arguments still carries the `,` type tag, which is how most devices are asked for a value. The transport is yours; asio comes with Crow.
 
 ## 5. Adding a plugin, step by step
 

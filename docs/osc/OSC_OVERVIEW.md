@@ -116,7 +116,7 @@ Verified against vendor documents on 2026-11-30 (details and sources: `_discover
 | Port | **4482**, UDP and TCP, beside 4480 (HTTP/WS) and 4481 (discovery). User-definable (D-18). |
 | Interface | The server's `--bind` address by default; user-definable. |
 | UDP | One message or bundle per datagram. A UDP client is identified by source `ip:port`. |
-| TCP | Framing detected from the first byte: `0xC0` → SLIP double-END (OSC 1.1), `0x00` → int32 length prefix (OSC 1.0). One client per connection. Use TCP for large replies (cue lists, the tunnel). |
+| TCP | Framing detected from the first byte: `0xC0` → SLIP double-END (OSC 1.1), `0x00` → int32 length prefix (OSC 1.0), `/` or `#` → SLIP from a sender that only ends packets with END. One client per connection. Use TCP for large replies (cue lists, the tunnel). |
 | Replies (UDP) | To the packet's source `ip:port`, unless the client sets `/liveplay/replyPort ,i <port>`. |
 | Replies (TCP) | On the same connection. |
 | Broadcast-all | To each configured `host:port` (unicast or a broadcast address), UDP. |

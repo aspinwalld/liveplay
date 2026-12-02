@@ -673,6 +673,21 @@ its own commit/PR).
   no-args), `osc_framing_test` (SLIP with END/ESC in payload, partial reads, back-to-back packets, garbage
   between frames; length prefix split across reads; oversize → close), `osc_pattern_test` (the OSC 1.0 rule
   table, `[!a-c]`, `{a,b}`, `//` at start/middle, no match across `/`), a 100 000-packet mutation test.
+- **Status:** done 2026-12-01. `liveplay-osc-core` (`codec`, `framing`, `pattern`) is built, `events/osc.hpp`
+  forwards to it, and `events/osc.cpp` is removed. The four suites (80 + 34 + 100 + 5 checks) pass, with no
+  warnings, under:
+  - MSVC with ASan;
+  - GCC 15.2 with ASan + UBSan in WSL.
+
+  All 11 planted bugs were caught. The MSVC server build is clean, and `events-e2e.js` passes against it.
+  `xair-e2e.js` was not run because no mixer was connected.
+
+  Two choices were made while building it:
+  - TCP also accepts SLIP without the leading END (first byte `/` or `#`).
+  - A SLIP frame over 64 KiB is dropped rather than closing the connection (SLIP can resync; a length prefix
+    can't).
+
+  Not verified: macOS (Clang).
 
 ### WP2 (Core): Service-plugin framework
 
@@ -888,6 +903,16 @@ end (WP12). Each WP ends by running, on the Windows dev machine:
    run it when the user has it connected, else list it as not run.
 
 What local runs can't cover, and what to do about it:
+
+- **Windows Smart App Control**: the user turned it off on 2026-12-01 for this work; their Windows lets it be
+  turned back on. If builds start failing with "Permission denied" or "An Application Control policy has blocked
+  this file", it is back on. When on, it blocks unsigned executables and DLLs it hasn't seen before, by
+  reputation. It blocked the new `liveplay-server.exe`, one of four
+  new test executables, Chocolatey's `ninja.exe`, and earlier the bundled `libsodium.dll`/`z.dll` and temp copies
+  that e2e suites make. It has no per-path allow-list: Defender exclusions don't affect it. Until it's off, run
+  unit tests in WSL (`g++` with `-fsanitize=address,undefined`), configure with Visual Studio's own Ninja
+  (`-DCMAKE_MAKE_PROGRAM=…/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe`), and list Windows runs
+  that were blocked as not run. Never alter a binary to get it past the block.
 
 - **macOS** (arm64, x64): no local build. Keep the OSC code to standard C++20, asio and nlohmann/json, with no
   platform APIs and no `#ifdef _WIN32` in protocol code. The first macOS build is CI at the end. Clang differences
