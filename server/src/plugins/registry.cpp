@@ -181,11 +181,20 @@ void ServiceRegistry::start_all(ApiClient& api, const ConfigSource& config_for) 
     }
 }
 
+// Once stop_all() has begun, apply_config() and status() answer at once rather
+// than queue for the plugin's lock. Callers that kept queueing (an HTTP client
+// polling status during shutdown) could otherwise hold stop_all() off for as
+// long as they kept coming: std::mutex promises no fairness, and on Windows a
+// waiter can lose to the same few threads for a minute (seen in the hammer test).
 std::string ServiceRegistry::apply_config(std::string_view id, const nlohmann::json& config) {
     Entry* e = nullptr;
     {
         std::lock_guard lk{mutex_};
         e = find_locked(id);
+        if (e && stopping_)
+            return e->state == State::running || e->state == State::starting
+                       ? std::format("service plugin '{}' is stopping with the server", id)
+                       : std::format("service plugin '{}' is not running", id);
     }
     if (!e) return std::format("there is no service plugin '{}'", id);
 
@@ -206,6 +215,7 @@ std::optional<nlohmann::json> ServiceRegistry::status(std::string_view id) const
     {
         std::lock_guard lk{mutex_};
         e = find_locked(id);
+        if (stopping_) return std::nullopt;   // see apply_config
     }
     if (!e) return std::nullopt;
 

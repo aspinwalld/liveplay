@@ -52,16 +52,30 @@ public:
                                 std::string_view bearer = {}) = 0;
 
     // A WebSocket command as the API defines it, e.g.
-    // {"type": "set_next_item", "uuid": "..."}.
+    // {"type": "set_next_item", "item_uuid": "..."}, checked against the same
+    // credential rules as a socket. `status` is 200 when it ran (`body` is the
+    // reply a socket would get, such as a pong, or null), 400 when it was
+    // refused (`body` is the {"type": "error", "message": ...} a socket would
+    // get), and 401 without a valid credential. The commands that set
+    // something about one connection (set_locale, set_meter_hz, set_view,
+    // set_analyser) are refused: there is no connection here.
     virtual ApiResponse command(const nlohmann::json& ws_message,
                                 std::string_view bearer = {}) = 0;
 
-    // Every frame a WebSocket session receives, exactly as it receives it.
-    // The callback may run under the control server's WebSocket lock, so it
-    // must only enqueue: no locks of its own beyond the queue's, no API calls.
+    // Every frame a WebSocket session receives, in the order it receives
+    // them: a playback_snapshot within one broadcast tick of subscribing,
+    // then meters, cue_state and doc_patch frames. Secrets are masked as they
+    // are for an API token's socket.
+    //
+    // The callback runs under the control server's WebSocket lock, so it must
+    // only enqueue: it may take its queue's own lock and nothing else, and
+    // may not call the API. Destroying the handle stops the callbacks; once
+    // the destructor returns, none is running or will run. So never destroy
+    // it from inside the callback, or while holding the lock the callback
+    // takes.
     virtual FrameSubscription on_frame(std::function<void(std::string frame)> cb) = 0;
 
-    // Whether the server requires a login (any account exists).
+    // Whether the server requires a login.
     virtual bool auth_required() = 0;
 
     // What a bearer token is: true for an API token, false for a user's

@@ -825,18 +825,51 @@ std::optional<UserStore::Principal> UserStore::verify_api_token(
     const std::string presented = blake2b_b64(raw.data(), raw.size());
     sodium_memzero(raw.data(), raw.size());
 
-    std::lock_guard lock{mutex_};
-    const TokenRecord* r = find_token_locked(id);
-    if (!r) return std::nullopt;
     // Constant time. Both sides are a base64 BLAKE2b digest, so a length
     // mismatch means the stored value is not one and there is nothing to
     // compare — sodium_memcmp requires equal lengths to be meaningful.
-    if (r->hash.size() != presented.size()) return std::nullopt;
-    if (sodium_memcmp(r->hash.data(), presented.data(), presented.size()) != 0)
-        return std::nullopt;
+    const auto matches = [&](const TokenRecord& r) {
+        return r.token.id == id && r.hash.size() == presented.size() &&
+               sodium_memcmp(r.hash.data(), presented.data(), presented.size()) == 0;
+    };
+    std::lock_guard lock{mutex_};
+    // The stored tokens, then the service principals (issue_service_token):
+    // both kinds of API token, and both answer the same way.
+    const TokenRecord* r = find_token_locked(id);
+    if (!r || !matches(*r)) {
+        r = nullptr;
+        for (const auto& s : service_tokens_)
+            if (matches(s)) { r = &s; break; }
+    }
+    if (!r) return std::nullopt;
 
     // Operator tier, always. A token has no role of its own to raise.
     return Principal{r->token.id, r->token.name, UserRole::Operator, Kind::ApiToken};
+}
+
+std::string UserStore::issue_service_token(const std::string& name) {
+    if (!ensure_sodium()) return {};
+
+    unsigned char secret[kApiTokenSecretBytes];
+    randombytes_buf(secret, sizeof(secret));
+
+    TokenRecord rec;
+    // The '-' is what no stored token's id can hold: create_api_token makes
+    // hex, and an import refuses any id that isn't alphanumeric. So a file
+    // brought in from another machine can never carry this id.
+    rec.token.id         = "service-" + random_hex(8);
+    rec.token.name       = name;
+    rec.token.created_at = now_unix();
+    rec.hash             = blake2b_b64(secret, sizeof(secret));
+    const std::string presented = std::string{kApiTokenPrefix} + rec.token.id + "_" +
+                                  b64_encode(secret, sizeof(secret));
+    sodium_memzero(secret, sizeof(secret));
+
+    std::lock_guard lock{mutex_};
+    service_tokens_.push_back(std::move(rec));
+    // info, not the warn a stored token gets: nothing outlives this process.
+    Logger::info("UserStore: service principal '{}' issued (in memory only)", name);
+    return presented;
 }
 
 void UserStore::note_api_token_use(const std::string& id) {

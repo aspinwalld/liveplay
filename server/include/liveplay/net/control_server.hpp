@@ -104,6 +104,8 @@
 #include "liveplay/core/user_store.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -166,6 +168,37 @@ public:
 
     bool start();
     void stop();
+
+    // ---- Sessions without a socket, for service plugins (OSC WP3) --------
+    // An in-process service plugin follows the show from the same frames a
+    // WebSocket client gets, without opening a socket to itself: a virtual
+    // session is fed by every fan-out that feeds a socket (the broadcast
+    // loop's playback_snapshot, meters and cue_state; doc_patch and
+    // event_connections_changed; the default locale), in the same order, with
+    // secrets masked as for an API token whether or not the login is on.
+    // Its credential is checked on every fan-out as a socket's is, and a
+    // session that fails the check gets nothing more.
+    //
+    // `sink` runs under ws_mutex and must only enqueue (see
+    // plugins/service.hpp, ApiClient::on_frame). After
+    // remove_virtual_session returns, it is not running and never runs again.
+    using FrameSink = std::function<void(std::string frame)>;
+    std::uint64_t add_virtual_session(std::string label, std::string credential,
+                                      FrameSink sink);
+    void          remove_virtual_session(std::uint64_t id);
+
+    // A WebSocket command with no socket: what /ws's onmessage does, with the
+    // credential checked as the socket's handshake checks it. `peer` names
+    // the sender in the log. `status` is 200 when the command ran (`reply`
+    // is what a socket would be sent, or empty), 400 when it was refused
+    // (`reply` is the error frame), 401 without a valid credential and 503
+    // once the server is stopping.
+    struct CommandOutcome {
+        int         status = 200;
+        std::string reply;
+    };
+    CommandOutcome run_command(const std::string& message, const std::string& credential,
+                               const std::string& peer);
 
 private:
     audio::AudioEngine& engine_;

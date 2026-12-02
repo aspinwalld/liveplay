@@ -472,7 +472,10 @@ int main() {
             });
         r.start_all(api, config_for);
         std::this_thread::sleep_for(200ms);
+        const auto stop_began = std::chrono::steady_clock::now();
         r.stop_all();
+        const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - stop_began).count();
         std::this_thread::sleep_for(50ms);
         done = true;
         for (auto& t : pool) t.join();
@@ -480,6 +483,30 @@ int main() {
               std::to_string(calls.load()) + " calls, " + std::to_string(answered.load()) + " answered");
         check("hammered: calls were answered while it ran, and it stopped once",
               answered > 0 && count_of(journal_copy(), "0:stop") == 1);
+        // Windows' std::mutex is unfair: before callers were turned away once
+        // stopping, this took anywhere from 1 s to a minute.
+        check("hammered: the callers can't hold stop_all off", stop_ms < 1000, std::to_string(stop_ms) + " ms");
+    }
+    {
+        // Once stopping has begun, settings and status are answered at once,
+        // not after the plugin's stop() (300 ms here) lets go of its lock.
+        Script a{"a"};
+        a.call_time = 300ms;
+        reset({a});
+        ServiceRegistry r{{make_scripted<0>}};
+        r.start_all(api, config_for);
+        std::thread t([&] { r.stop_all(); });
+        for (int i = 0; i < 200 && !has(journal_copy(), "0:stop"); ++i) std::this_thread::sleep_for(1ms);
+        const auto asked = std::chrono::steady_clock::now();
+        const std::string why = r.apply_config("a", json{{"late", true}});
+        const auto st = r.status("a");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - asked).count();
+        t.join();
+        check("while stopping: settings and status are answered at once",
+              has(journal_copy(), "0:stop") && ms < 100 && !st.has_value(), std::to_string(ms) + " ms");
+        check("while stopping: settings are refused as stopping, and never delivered",
+              why.find("stopping") != std::string::npos && !has(journal_copy(), "0:apply {\"late\":true}"), why);
     }
     {
         // stop_all while a plugin is starting: it is stopped once start()

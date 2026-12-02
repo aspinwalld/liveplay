@@ -77,6 +77,7 @@ Each accepts an optional server executable path. Their default points at the Win
 | `user-prefs-e2e.js` | Profiles and restart; temporarily owns users and prefs |
 | `server-config-e2e.js` | Stored/effective configuration and lock; temporarily owns configuration |
 | `service-plugins-e2e.js` | Service plugins (OSC WP2): one starts after the control server and is stopped, its thread joined, before it stops; one that fails while being created, started or stopped is logged and the server runs and quits normally. `<port> <testPluginExe> [plainExe]`: the first binary must be built with `-DLIVEPLAY_TEST_SERVICE_PLUGIN=ON`, the optional second without it (checked to start no plugin). Each run uses a temporary data folder |
+| `osc-apiclient-e2e.js` | The API service plugins are given (OSC WP3), driven through the test plugin: its frames equal a WebSocket client's, frame for frame, through a scripted cue run; socketless commands; secrets masked as for an API token with the login off and on; with the login on it acts as an in-memory API token named OSC that the Server tier and the filesystem refuse, `/api/tokens` doesn't list, `users.json` doesn't hold and nobody can revoke; a client's own token per call, revoked at once. `<port> <testPluginExe>`; uses a temporary data folder |
 
 Run these serially. Read their setup/cleanup code before using a binary directory that contains real installation data.
 

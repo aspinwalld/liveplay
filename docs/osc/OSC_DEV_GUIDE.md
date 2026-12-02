@@ -64,13 +64,16 @@ server/src/plugins/
     state.cpp        state model: frames → leaf values, diffing, derived values (next, remaining)
     subs.cpp         subscriptions, broadcast destinations, rate classes, coalescing, flush
     control.cpp      continuous-control coalescing and the live + settle writer (D-15)
+server/include/liveplay/net/api_client_local.hpp
 server/src/net/api_client_local.cpp     in-process ApiClient: loopback REST + virtual session
 
 server/tests/osc_*_test.cpp             CTest unit suites (codec, framing, pattern, address, coerce, subs)
 server/tests/service_registry_test.cpp  CTest unit suite for the service-plugin registry
+server/tests/service_principal_test.cpp CTest unit suite for the in-memory service principal
 server/tests/e2e/lib/osc.js             tiny OSC encoder/decoder for Node tests (no npm dependency)
 server/tests/e2e/osc-*.js               integration suites (§8)
 server/tests/e2e/service-plugins-e2e.js the registry in a real server (needs the test-plugin build)
+server/tests/e2e/osc-apiclient-e2e.js   the ApiClient in a real server, through the test plugin (same build)
 
 docs-site/public/api/osc.json           the address map and catalog classification (§5)
 docs-site/scripts/check-osc-map.mjs     the parity check (§5)
@@ -83,7 +86,7 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 |---|---|---|
 | `server/CMakeLists.txt` | 1, 2, 3, 5 | New targets; embed `osc.json`; tests |
 | `server/include/liveplay/events/osc.hpp`, `server/src/events/osc.cpp` | 1 | Become thin forwards to `liveplay/osc/codec.hpp`; event plugins must behave identically |
-| `server/src/main.cpp` | 2 | Start service plugins after `ControlServer::start()`, stop them before it stops |
+| `server/src/main.cpp` | 2, 3 | Start service plugins after `ControlServer::start()`, stop them before it stops (2); hand them the real `ApiClient` (3) |
 | `server/include/liveplay/net/control_server.hpp`, `server/src/net/control_server.cpp` | 3, 4 | Virtual sessions; WS-command entry without a socket; `GET /api/osc/status` |
 | `server/include/liveplay/core/user_store.hpp`, `server/src/core/user_store.cpp` | 3 | In-memory service principal |
 | `server/include/liveplay/core/server_config.hpp`, `server/src/core/server_config.cpp` | 4 | Structured `osc` object; live apply |
@@ -271,8 +274,29 @@ the plugins, and its guarantees are what a plugin may rely on:
 - `ServiceRegistry::start_all(api, config_for)` reads each plugin's settings under that plugin's lock, just
   before its start. A change delivered through `apply_config(id, …)` while it starts therefore waits, and is
   never lost.
+- Once `stop_all()` has begun, `apply_config()` and `status()` answer at once ("stopping with the server",
+  nullopt) instead of queueing for the plugin's lock, so callers can't hold the shutdown off. `std::mutex` is
+  not fair: in the WP2 hammer test, four callers held `stop_all()` off for up to 55 s on Windows (found in WP3).
 - Ids are lowercase letters, digits and `-`, start with a letter, and are at most 32 characters, since the id
   becomes a settings key and a route segment.
+
+What the `ApiClient` (`net/api_client_local.hpp`, WP3) does, beyond the signatures:
+
+- `request()` is a real HTTP request to the control server's bind address (127.0.0.1 for a wildcard bind), so
+  `AuthGuard` admits, refuses and masks it as it would a LAN client. The path is sent as given (percent-encode
+  what needs it); one with spaces, control or non-ASCII characters is refused with status 0. Timeout 2 s.
+  A request that got no answer reports status 0 and is never retried, since it may have run. Connections are
+  kept open between requests (at most 8, each for at most 2 s idle, inside Crow's 5 s).
+- Credential: the `bearer` argument when given; else, with the login on, the service principal (an API token
+  named "OSC" that exists only in memory: `UserStore::issue_service_token`); with the login off, none.
+- `command()` runs `ControlServer::run_command`: status 200 (body: the reply a socket would get, or null),
+  400 (body: the socket's `{"type":"error"}` frame), 401 (no valid credential), 503 (server stopping). The four
+  commands about one connection are refused (D-33).
+- `on_frame()` registers a virtual session: a `playback_snapshot` within one broadcast tick, then every frame
+  a socket with no meter rate or analyser of its own gets, in the same order, masked as for an API token
+  (D-33). The callback runs under `ws_mutex` and may take only its own queue's lock. Destroying the handle
+  removes the session; once that returns, no callback runs. Never destroy it from inside the callback or while
+  holding the lock the callback takes.
 
 ## 5. Parity contract
 
@@ -754,6 +778,41 @@ its own commit/PR).
 - **Tests:** new e2e `osc-apiclient-e2e.js` (compare frames with a WS client side by side); `auth-e2e.js`,
   `credentials-e2e.js`, `client-session-e2e.js` still pass. Teeth: drop the masking for virtual sessions and see
   the credential assertion fail.
+- **Status:** done 2026-12-01. What was built:
+  - `UserStore::issue_service_token`: an API token held in memory only. It is never in `users.json`, an export or
+    `/api/tokens`, can't be renamed or revoked, survives an import, and has an id (`service-…`) that no stored
+    or imported token can have.
+  - `ControlServer` virtual sessions (`add_virtual_session` / `remove_virtual_session`), fed by every fan-out
+    that feeds a socket: the broadcast loop, `broadcast_doc_patch`, `broadcast_event_connections`, and the
+    default-locale frame. They get the API-token masking (D-33) and the same credential re-check.
+    `broadcast_to_user` skips them.
+  - `ControlServer::run_command`: `handle_ws_message` now takes a peer name instead of the socket.
+  - `net/api_client_local.hpp/.cpp` (`LocalApiClient`), and `main.cpp` hands it to the plugins in place of
+    WP2's stub. It is built only when the build has a service plugin, so a release build issues no credential
+    and logs nothing new.
+  - The test plugin records its frames and runs API calls a test hands it through a folder
+    (`LIVEPLAY_TEST_SERVICE_DIR`).
+
+  Test results:
+  - `osc-apiclient-e2e.js` (52 checks) passes on Windows, in all six runs. Through a scripted cue run (play,
+    an arm from the plugin, GO, a stop from the socket, Stop All, a natural end), the plugin's 80 frames equal
+    the socket's frame for frame.
+  - `service_principal_test` (32 checks) passes under MSVC `/W4` (25 runs) and under GCC 15.2 in WSL with
+    ASan+UBSan and with TSan.
+  - Planted bugs: 12 of 12 caught by the e2e, including the guide's own (virtual sessions sent the unmasked
+    `doc_patch`); 5 of 5 by the principal test; 2 of 2 by the new registry checks. WP2's 13 still all caught.
+  - `auth-e2e.js` (110 checks), `credentials-e2e.js` (49), `client-session-e2e.js` (20), `stability-e2e.js`
+    (both builds), `events-e2e.js` (22), `service-plugins-e2e.js` and CTest (20 suites) all pass.
+
+  Found and fixed on the way:
+  - The registry change in §4: `stop_all()` could be held off by callers for up to 55 s.
+  - "No new lock under `ws_mutex`": the only lock a virtual session adds there is the plugin's own queue lock,
+    a leaf. The `UserStore` lock its re-check takes is the one sockets already take there.
+
+  Left for later WPs:
+  - The 2 s timeout is the guide's; a long request (loading a big show) can outlast it. WP6 should decide
+    per route.
+  - Not verified: macOS (Clang), and the e2e suites on Linux.
 
 ### WP4 (Core): Configuration and status
 

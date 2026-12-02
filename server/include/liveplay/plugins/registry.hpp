@@ -66,12 +66,14 @@ public:
     void start_all(ApiClient& api, const ConfigSource& config_for);
 
     // Deliver a changed configuration to a running plugin. Returns "" once
-    // applied, or why not: no such plugin, not running, or its own refusal.
+    // applied, or why not: no such plugin, not running, stopping (answered at
+    // once from the moment stop_all() begins, so callers can't hold it off),
+    // or its own refusal.
     std::string apply_config(std::string_view id, const nlohmann::json& config);
 
     // The plugin's own status() while it runs; nullopt when there is no such
-    // plugin or it is not running. A status() that throws gives
-    // {"error": "<why>"}.
+    // plugin, it is not running, or stop_all() has begun (answered at once, as
+    // above). A status() that throws gives {"error": "<why>"}.
     std::optional<nlohmann::json> status(std::string_view id) const;
 
     // Every plugin this registry tried to start, in start order.

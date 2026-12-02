@@ -218,8 +218,10 @@ add_executable(liveplay-server
     src/events/plugins/xair.cpp
 
     # Service plugins: long-running parts of the server that see LivePlay
-    # only through the API (liveplay/plugins/service.hpp).
+    # only through the API (liveplay/plugins/service.hpp), and that API:
+    # loopback REST, socketless commands and a virtual session.
     src/plugins/registry.cpp
+    src/net/api_client_local.cpp
 )
 
 target_include_directories(liveplay-server
@@ -227,8 +229,9 @@ target_include_directories(liveplay-server
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-# A service plugin with a worker thread and nothing else, for the suites that
-# check the service-plugin framework (server/tests/e2e/service-plugins-e2e.js).
+# A service plugin with a worker thread, which a test can also drive through
+# its ApiClient from outside, for the suites that check the service-plugin
+# framework (server/tests/e2e/service-plugins-e2e.js, osc-apiclient-e2e.js).
 # Never on in a release build.
 option(LIVEPLAY_TEST_SERVICE_PLUGIN "Build in the 'test' service plugin" OFF)
 if(LIVEPLAY_TEST_SERVICE_PLUGIN)
@@ -474,6 +477,27 @@ if(LIVEPLAY_BUILD_TESTS)
         PRIVATE nlohmann_json::nlohmann_json Threads::Threads
     )
     add_test(NAME service_registry COMMAND liveplay-service-registry-tests)
+
+    # The service principal (OSC WP3): an API token that answers like any
+    # other and exists only in memory: never in users.json, an export or the
+    # token list, never revocable, untouched by an import.
+    add_executable(liveplay-service-principal-tests
+        tests/service_principal_test.cpp
+        src/core/user_store.cpp
+        src/logger.cpp
+    )
+    target_include_directories(liveplay-service-principal-tests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(liveplay-service-principal-tests
+        PRIVATE nlohmann_json::nlohmann_json Threads::Threads
+    )
+    if(TARGET unofficial-sodium::sodium)
+        target_link_libraries(liveplay-service-principal-tests PRIVATE unofficial-sodium::sodium)
+    elseif(TARGET sodium)
+        target_link_libraries(liveplay-service-principal-tests PRIVATE sodium)
+    endif()
+    add_test(NAME service_principal COMMAND liveplay-service-principal-tests)
 endif()
 
 # ---------------------------------------------------------------------------

@@ -259,6 +259,50 @@ struct ControlServer::Impl {
     // line always means one connection. Guarded by ws_mutex.
     std::uint64_t next_client_id = 1;
 
+    // A session with no socket, for an in-process service plugin (OSC WP3;
+    // ControlServer::add_virtual_session). It is fed at every place a socket
+    // is, so its frames are the ones a WebSocket client gets, in the same
+    // order. Not listed by /api/clients and not in client_views: it is not a
+    // person's window, and the plugin reports its own clients.
+    //
+    // Always handed the copy masked for an API token, even with the login off:
+    // what it receives goes on to OSC devices, often by UDP to several of them,
+    // and the plugin needs no header value to do its work.
+    struct VirtualSession {
+        std::uint64_t                    id = 0;
+        std::string                      label;        // for the log: the plugin's principal
+        std::string                      credential;   // never logged
+        std::function<void(std::string)> sink;         // enqueues; runs under ws_mutex
+        bool                             wants_snapshot = true;
+        bool                             auth_rejected  = false;
+        bool                             sink_failed    = false;   // logged once
+    };
+    std::vector<VirtualSession> virtual_sessions;   // guarded by ws_mutex
+
+    // authorize_ws_locked for a virtual session, and as sticky.
+    bool authorize_virtual_locked(VirtualSession& v, core::UserStore& users) {
+        if (v.auth_rejected) return false;
+        if (!users.auth_required()) return true;
+        if (!v.credential.empty() && users.verify_token(v.credential)) return true;
+        v.auth_rejected = true;
+        Logger::warn("Virtual session #{} ({}) no longer has a valid credential; it gets no more frames",
+                     v.id, v.label);
+        return false;
+    }
+    // Caller holds ws_mutex. The sink only enqueues; a throw from it (out of
+    // memory, say) costs that session one frame, not everyone else theirs.
+    static void deliver_locked(VirtualSession& v, const std::string& frame) {
+        try {
+            v.sink(frame);
+        } catch (...) {
+            if (!v.sink_failed) {
+                v.sink_failed = true;
+                Logger::error("Virtual session #{} ({}) failed to take a frame; "
+                              "later failures are not logged", v.id, v.label);
+            }
+        }
+    }
+
     // Async waveform-generation queue. REST handler enqueues a task and
     // returns immediately; waveform_worker() processes them one at a time and
     // broadcasts a waveform_ready doc_patch when each finishes.
@@ -1362,6 +1406,8 @@ void ControlServer::broadcast_loop() {
             std::lock_guard lock{impl_->ws_mutex};
             for (const auto& [_, s] : impl_->ws_clients)
                 if (s.wants_snapshot) { has_pending = true; break; }
+            for (const auto& v : impl_->virtual_sessions)
+                if (v.wants_snapshot) { has_pending = true; break; }
         }
         std::string snapshot_serialized;
         if (has_pending) {
@@ -1452,6 +1498,18 @@ void ControlServer::broadcast_loop() {
             }
             catch (...) { /* connection will be cleaned up by onclose */ }
         }
+        // The same frames, in the same order, for the sessions with no
+        // socket. They have no meter rate or analyser of their own, so they
+        // get what a socket that never asked for either gets.
+        for (auto& v : impl_->virtual_sessions) {
+            if (!impl_->authorize_virtual_locked(v, users_)) continue;
+            if (!snapshot_serialized.empty() && v.wants_snapshot) {
+                v.wants_snapshot = false;
+                Impl::deliver_locked(v, snapshot_serialized);
+            }
+            Impl::deliver_locked(v, serialized);
+            for (const auto& e : cue_state_events) Impl::deliver_locked(v, e);
+        }
 
         // Sleep to maintain the broadcast cadence (absolute deadline; see
         // next_tick comment above). After a long stall, re-anchor instead of
@@ -1508,6 +1566,11 @@ void ControlServer::broadcast_doc_patch(const json& payload) {
         if (!impl_->authorize_ws_locked(c, users_)) continue;
         try { c->send_text(session.is_api && !for_tokens.empty() ? for_tokens : serialized); }
         catch (...) { /* onclose will clean up dead connections */ }
+    }
+    // A virtual session gets an API token's copy (see Impl::VirtualSession).
+    for (auto& v : impl_->virtual_sessions) {
+        if (!impl_->authorize_virtual_locked(v, users_)) continue;
+        Impl::deliver_locked(v, for_tokens.empty() ? serialized : for_tokens);
     }
 }
 
@@ -1569,6 +1632,10 @@ void ControlServer::broadcast_event_connections(const json& connections) {
         try { c->send_text(session.is_api ? hidden : full); }
         catch (...) { /* onclose will clean up dead connections */ }
     }
+    for (auto& v : impl_->virtual_sessions) {
+        if (!impl_->authorize_virtual_locked(v, users_)) continue;
+        Impl::deliver_locked(v, hidden);
+    }
 }
 
 void ControlServer::broadcast_to_user(const std::string& user_id, const json& payload) {
@@ -1587,6 +1654,8 @@ void ControlServer::broadcast_to_user(const std::string& user_id, const json& pa
         Logger::error("broadcast_to_user: serialization failed: {}", e.what());
         return;
     }
+    // Sockets only: a virtual session belongs to a service plugin, not to
+    // anybody's account.
     std::lock_guard lock{impl_->ws_mutex};
     for (auto& [c, session] : impl_->ws_clients) {
         if (session.user_id != user_id) continue;
@@ -1866,14 +1935,17 @@ struct SessionOps {
     std::function<void(const std::string&)>        set_analyser;
 };
 
-static std::string handle_ws_message(crow::websocket::connection& conn,
+// `peer` names the sender for the log: the socket's remote address, or a
+// service plugin's principal when ControlServer::run_command calls this with
+// no socket at all (OSC WP3). Nothing else here needs the connection.
+static std::string handle_ws_message(const std::string& peer,
                                      const std::string& msg,
                                      audio::AudioEngine& engine,
                                      core::ProjectState& state,
                                      const std::string& server_addr,
                                      const std::function<void(const json&)>& broadcast,
                                      const SessionOps& session) {
-    Logger::api_request("Client ({}) -> Server ({}) : {}", conn.get_remote_ip(), server_addr, msg);
+    Logger::api_request("Client ({}) -> Server ({}) : {}", peer, server_addr, msg);
 
     json j;
     try { j = json::parse(msg); }
@@ -2011,7 +2083,7 @@ static std::string handle_ws_message(crow::websocket::connection& conn,
             if (cue) {
                 const float db = j.value("db", 0.0f);
                 Logger::api_request("Client ({}) -> Server ({}) : WS gain cue_id={} db={:.1f}",
-                                    conn.get_remote_ip(), server_addr, cue->value, db);
+                                    peer, server_addr, cue->value, db);
                 state.set_cue_gain_db(*cue, db);
             }
         }
@@ -2021,7 +2093,7 @@ static std::string handle_ws_message(crow::websocket::connection& conn,
                 const auto in_ms  = j.value("in_ms",  (long long)0);
                 const auto out_ms = j.value("out_ms", (long long)0);
                 Logger::api_request("Client ({}) -> Server ({}) : WS fade cue_id={} in={}ms out={}ms",
-                                    conn.get_remote_ip(), server_addr, cue->value, in_ms, out_ms);
+                                    peer, server_addr, cue->value, in_ms, out_ms);
                 state.set_cue_fade_in (*cue, std::chrono::milliseconds{in_ms});
                 state.set_cue_fade_out(*cue, std::chrono::milliseconds{out_ms});
             }
@@ -2256,6 +2328,95 @@ static std::string handle_ws_message(crow::websocket::connection& conn,
         return json({{"type", "error"}, {"message", "internal error"}}).dump();
     }
     return {};
+}
+
+// ---------------------------------------------------------------------------
+// Sessions without a socket (OSC WP3) — see control_server.hpp
+// ---------------------------------------------------------------------------
+std::uint64_t ControlServer::add_virtual_session(std::string label, std::string credential,
+                                                 FrameSink sink) {
+    std::lock_guard lock{impl_->ws_mutex};
+    Impl::VirtualSession v;
+    v.id         = impl_->next_client_id++;
+    v.label      = std::move(label);
+    v.credential = std::move(credential);
+    v.sink       = std::move(sink);
+    // Its playback_snapshot comes on the next broadcast tick, as a socket's
+    // does, and for the same reason: building one takes the project and
+    // engine locks, which must not be taken under ws_mutex.
+    v.wants_snapshot = true;
+    Logger::info("Virtual session #{} opened for {}", v.id, v.label);
+    impl_->virtual_sessions.push_back(std::move(v));
+    return impl_->virtual_sessions.back().id;
+}
+
+void ControlServer::remove_virtual_session(std::uint64_t id) {
+    // Under ws_mutex, which every delivery holds: once this returns, the sink
+    // is not running and is gone. It is destroyed outside the lock, in case
+    // what it captured takes a lock of its own on the way out.
+    Impl::VirtualSession gone;
+    {
+        std::lock_guard lock{impl_->ws_mutex};
+        auto& all = impl_->virtual_sessions;
+        const auto it = std::find_if(all.begin(), all.end(),
+                                     [id](const Impl::VirtualSession& v) { return v.id == id; });
+        if (it == all.end()) return;
+        gone = std::move(*it);
+        all.erase(it);
+    }
+    Logger::info("Virtual session #{} ({}) closed", gone.id, gone.label);
+}
+
+ControlServer::CommandOutcome ControlServer::run_command(const std::string& message,
+                                                         const std::string& credential,
+                                                         const std::string& peer) {
+    const auto error = [](const std::string& text) {
+        return json{{"type", "error"}, {"message", text}}.dump();
+    };
+    if (!running_.load(std::memory_order_acquire))
+        return {503, error("the server is stopping")};
+
+    // The handshake's rule (/ws .onaccept), asked on every command, since
+    // there is no handshake: with the login on, a credential the store
+    // accepts, of either kind; with it off, none is needed.
+    if (users_.auth_required()) {
+        const auto principal = credential.empty()
+                                   ? std::optional<core::UserStore::Principal>{}
+                                   : users_.verify_token(credential);
+        if (!principal) return {401, error("authentication required")};
+        if (principal->is_api()) users_.note_api_token_use(principal->id);
+    }
+
+    // What a socket sets about itself has no socket to set it on. Refused by
+    // name rather than left to the handler, which would answer nothing at all
+    // for these without the session hooks below.
+    const json parsed = json::parse(message, nullptr, false);
+    if (const auto it = parsed.is_object() ? parsed.find("type") : parsed.end();
+        it != parsed.end() && it->is_string()) {
+        const auto type = it->get<std::string>();
+        if (type == "set_locale" || type == "set_meter_hz" || type == "set_view" ||
+            type == "set_analyser")
+            return {400, error("'" + type + "' sets something about one WebSocket connection, "
+                               "and this command has none")};
+    }
+
+    std::string reply;
+    try {
+        reply = handle_ws_message(peer, message, engine_, state_, impl_->server_addr,
+                                  [this](const json& p) { broadcast_doc_patch(p); },
+                                  SessionOps{});
+    } catch (const std::exception& e) {
+        Logger::error("A command from {} threw past its handler: {}", peer, e.what());
+        return {400, error(e.what())};
+    } catch (...) {
+        Logger::error("A command from {} threw past its handler.", peer);
+        return {400, error("internal error")};
+    }
+    if (!reply.empty()) {
+        const json r = json::parse(reply, nullptr, false);
+        if (r.is_object() && r.value("type", std::string{}) == "error") return {400, reply};
+    }
+    return {200, reply};
 }
 
 // ---------------------------------------------------------------------------
@@ -3644,6 +3805,12 @@ void ControlServer::install_routes() {
                         if (!impl_->authorize_ws_locked(c, users_)) continue;
                         if (!s.locale.empty()) continue;
                         try { c->send_text(frame); } catch (...) { /* onclose cleans up */ }
+                    }
+                    // A virtual session can't choose a language of its own
+                    // (set_locale needs a socket), so it follows the default.
+                    for (auto& v : impl_->virtual_sessions) {
+                        if (!impl_->authorize_virtual_locked(v, users_)) continue;
+                        Impl::deliver_locked(v, frame);
                     }
                 }
                 return json_ok(json({{"ok", true}, {"locale", now}}));
@@ -6144,7 +6311,8 @@ void ControlServer::install_routes() {
                   broadcast_client_views();
                   return id;
               };
-              direct_reply = handle_ws_message(conn, data, engine_, state_, impl_->server_addr,
+              direct_reply = handle_ws_message(conn.get_remote_ip(), data, engine_, state_,
+                                               impl_->server_addr,
                                                [this](const json& p) { broadcast_doc_patch(p); },
                                                session);
           } catch (const std::exception& e) {

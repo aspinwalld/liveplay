@@ -369,6 +369,25 @@ public:
     // automation call would be a far worse trade than a timestamp that lags.
     void note_api_token_use(const std::string& id);
 
+    // ---- Service principals: the server's own plugins ---------------------
+    //
+    // A service plugin (plugins/service.hpp; the OSC interface is the first)
+    // reaches LivePlay only through the API, through the same door as anybody
+    // else, and with the login on it needs a credential to get in. The right
+    // one is an API token's: the operator tier, no filesystem, no Server tier,
+    // the same deny list (docs/osc/OSC_DEV_GUIDE.md §3.9).
+    //
+    // But not a token in this file. One that was would be listed beside the
+    // administrator's own on /api/tokens, could be revoked from there (cutting
+    // the plugin off until a restart), and would travel in an export to a
+    // machine whose plugins issue their own. So it lives in memory only:
+    // issued at boot, gone at exit, never written to users.json, never
+    // exported, never listed, never renamed or revoked, and untouched by an
+    // import. verify_token knows it like any other API token.
+    //
+    // Returns the bearer string, the only copy. Each call issues a new one.
+    std::string issue_service_token(const std::string& name);
+
     json to_json() const;   // includes hashes and the secret — for save() only
     bool from_json(const json& j);
 
@@ -404,6 +423,9 @@ private:
     std::filesystem::path    path_;
     std::vector<Record>      users_;
     std::vector<TokenRecord> tokens_;
+    // issue_service_token's. Never serialised, and never searched by
+    // find_token_locked, so nothing that names a token by id reaches them.
+    std::vector<TokenRecord> service_tokens_;
     std::string           token_secret_;   // base64; generated on first save
     bool                  corrupt_ = false;
     // Unset = nobody has chosen; see set_auth_required. Sparse on disk, so a
