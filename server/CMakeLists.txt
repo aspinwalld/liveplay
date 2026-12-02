@@ -216,12 +216,25 @@ add_executable(liveplay-server
     src/events/plugins/http.cpp
     src/events/plugins/liveplay.cpp
     src/events/plugins/xair.cpp
+
+    # Service plugins: long-running parts of the server that see LivePlay
+    # only through the API (liveplay/plugins/service.hpp).
+    src/plugins/registry.cpp
 )
 
 target_include_directories(liveplay-server
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+# A service plugin with a worker thread and nothing else, for the suites that
+# check the service-plugin framework (server/tests/e2e/service-plugins-e2e.js).
+# Never on in a release build.
+option(LIVEPLAY_TEST_SERVICE_PLUGIN "Build in the 'test' service plugin" OFF)
+if(LIVEPLAY_TEST_SERVICE_PLUGIN)
+    target_sources(liveplay-server PRIVATE src/plugins/test_service.cpp)
+    target_compile_definitions(liveplay-server PRIVATE LIVEPLAY_TEST_SERVICE_PLUGIN=1)
+endif()
 
 target_link_libraries(liveplay-server
     PRIVATE
@@ -443,6 +456,24 @@ if(LIVEPLAY_BUILD_TESTS)
         target_link_libraries(liveplay-osc-${_osc_test}-tests PRIVATE liveplay-osc-core)
         add_test(NAME osc_${_osc_test} COMMAND liveplay-osc-${_osc_test}-tests)
     endforeach()
+
+    # Service-plugin registry (OSC WP2): start order and reverse stop order,
+    # a plugin that throws anywhere is logged and disabled while the others
+    # run on, and no two calls into one plugin ever overlap. Runs the test
+    # plugin too, so its thread is seen joined.
+    add_executable(liveplay-service-registry-tests
+        tests/service_registry_test.cpp
+        src/plugins/registry.cpp
+        src/plugins/test_service.cpp
+        src/logger.cpp
+    )
+    target_include_directories(liveplay-service-registry-tests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(liveplay-service-registry-tests
+        PRIVATE nlohmann_json::nlohmann_json Threads::Threads
+    )
+    add_test(NAME service_registry COMMAND liveplay-service-registry-tests)
 endif()
 
 # ---------------------------------------------------------------------------

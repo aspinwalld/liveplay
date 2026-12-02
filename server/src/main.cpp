@@ -18,6 +18,7 @@
 #include "liveplay/util/unicode_path.hpp"
 #include "liveplay/net/control_server.hpp"
 #include "liveplay/net/discovery.hpp"
+#include "liveplay/plugins/registry.hpp"
 #include "liveplay/tray.hpp"
 
 #include <nlohmann/json.hpp>
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -978,6 +980,33 @@ static bool show_macos_port_conflict_dialog(int port, const std::string& pid) {
 #  endif // __APPLE__
 #endif // !_WIN32
 
+// What service plugins are handed until the in-process API client exists
+// (docs/osc/OSC_DEV_GUIDE.md, WP3): every call answers "unavailable", so a
+// plugin can start and stop but not yet act.
+class UnavailableApiClient final : public liveplay::plugins::ApiClient {
+public:
+    explicit UnavailableApiClient(const core::UserStore& users) : users_(users) {}
+
+    liveplay::plugins::ApiResponse request(std::string_view, std::string_view,
+                                           const nlohmann::json*, std::string_view) override {
+        return unavailable();
+    }
+    liveplay::plugins::ApiResponse command(const nlohmann::json&, std::string_view) override {
+        return unavailable();
+    }
+    liveplay::plugins::FrameSubscription on_frame(std::function<void(std::string)>) override {
+        return {nullptr, [](void*) {}};
+    }
+    bool auth_required() override { return users_.auth_required(); }
+    std::optional<bool> token_is_api(std::string_view) override { return std::nullopt; }
+
+private:
+    static liveplay::plugins::ApiResponse unavailable() {
+        return {0, nullptr, "the API is not available to service plugins in this build"};
+    }
+    const core::UserStore& users_;
+};
+
 } // namespace
 
 int server_main(int argc, char** argv) {
@@ -1442,6 +1471,17 @@ int server_main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------
+    // Service plugins (plugins/registry.hpp): long-running parts of the
+    // server that reach LivePlay only through the API, so they start once
+    // the control server is listening. One that fails is logged and left
+    // off; the server runs on without it.
+    // ------------------------------------------------------------------
+    UnavailableApiClient service_api{*users};
+    plugins::ServiceRegistry services;
+    services.start_all(service_api,
+                       [](std::string_view) { return nlohmann::json::object(); });
+
+    // ------------------------------------------------------------------
     // Crash-resume: if a previous instance crashed with an open project,
     // reload it now. We wait for audio loading to finish before playing.
     // ------------------------------------------------------------------
@@ -1561,6 +1601,9 @@ int server_main(int argc, char** argv) {
     reset_crash_restart_guard();
     if (beacon) beacon->stop();
     beacon.reset();
+    // Before the control server: a plugin may be mid-request to it, and must
+    // be able to finish that and join its threads.
+    services.stop_all();
     // In this order: the project's threads (sequencer, event lanes, fades)
     // report through callbacks that capture the control server, so they must
     // be gone before it is. Stopped first, it ignores anything still reported.

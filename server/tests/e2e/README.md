@@ -76,6 +76,7 @@ Each accepts an optional server executable path. Their default points at the Win
 | `users-e2e.js` | Profile pictures and account export/import; runs two servers (`LIVEPLAY_E2E_PORT`, default 4491, and the next port) from a temporary copy of the binary, so it never touches the real users file |
 | `user-prefs-e2e.js` | Profiles and restart; temporarily owns users and prefs |
 | `server-config-e2e.js` | Stored/effective configuration and lock; temporarily owns configuration |
+| `service-plugins-e2e.js` | Service plugins (OSC WP2): one starts after the control server and is stopped, its thread joined, before it stops; one that fails while being created, started or stopped is logged and the server runs and quits normally. `<port> <testPluginExe> [plainExe]`: the first binary must be built with `-DLIVEPLAY_TEST_SERVICE_PLUGIN=ON`, the optional second without it (checked to start no plugin). Each run uses a temporary data folder |
 
 Run these serially. Read their setup/cleanup code before using a binary directory that contains real installation data.
 

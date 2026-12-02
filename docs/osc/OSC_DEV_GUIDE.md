@@ -51,8 +51,10 @@ server/src/osc/                         its implementation (library target livep
 
 server/include/liveplay/plugins/
   service.hpp      ServicePlugin interface and ApiClient interface (§4)
+  registry.hpp     ServiceRegistry (start, stop, settings, status) and the builtin list
 server/src/plugins/
-  registry.cpp     builtin service plugins list (like events/builtin_plugins.cpp)
+  registry.cpp     builtin service plugins list (like events/builtin_plugins.cpp) and the registry
+  test_service.cpp a plugin with a worker thread only, built with -DLIVEPLAY_TEST_SERVICE_PLUGIN=ON
   osc/             the OSC service plugin (library target liveplay-osc-plugin)
     plugin.cpp       lifecycle, config apply
     net.cpp          UDP socket, TCP acceptor and sessions, client table, allow-list, leases
@@ -65,8 +67,10 @@ server/src/plugins/
 server/src/net/api_client_local.cpp     in-process ApiClient: loopback REST + virtual session
 
 server/tests/osc_*_test.cpp             CTest unit suites (codec, framing, pattern, address, coerce, subs)
+server/tests/service_registry_test.cpp  CTest unit suite for the service-plugin registry
 server/tests/e2e/lib/osc.js             tiny OSC encoder/decoder for Node tests (no npm dependency)
 server/tests/e2e/osc-*.js               integration suites (§8)
+server/tests/e2e/service-plugins-e2e.js the registry in a real server (needs the test-plugin build)
 
 docs-site/public/api/osc.json           the address map and catalog classification (§5)
 docs-site/scripts/check-osc-map.mjs     the parity check (§5)
@@ -252,6 +256,23 @@ public:
 };
 }
 ```
+
+`service.hpp` names the frame handle `FrameSubscription` (the same `unique_ptr` type). `registry.hpp` (WP2) runs
+the plugins, and its guarantees are what a plugin may rely on:
+
+- Plugins start in list order once the control server is listening, and stop in reverse before it stops.
+- The registry never makes two calls into one plugin at once (start, apply_config, status, stop share one lock).
+  So a plugin must not, from inside those calls, make an API request that reaches its own registry entry.
+- `stop()` is called exactly once after any `start()`, including one that threw, so a failed start can release
+  what it had begun. The plugin is destroyed right after.
+- A throw from the factory, `id()`, the settings source or `start()` is logged as an error and disables that
+  plugin only. A throw from `apply_config()` is returned as the refusal, and the plugin keeps running. A throw
+  from `status()` gives `{"error": …}`. A throw from `stop()` is logged, and the shutdown carries on.
+- `ServiceRegistry::start_all(api, config_for)` reads each plugin's settings under that plugin's lock, just
+  before its start. A change delivered through `apply_config(id, …)` while it starts therefore waits, and is
+  never lost.
+- Ids are lowercase letters, digits and `-`, start with a letter, and are at most 32 characters, since the id
+  becomes a settings key and a route segment.
 
 ## 5. Parity contract
 
@@ -696,6 +717,29 @@ its own commit/PR).
 - **Accept:** server starts and stops cleanly with zero and one plugin; a plugin throwing in `start()` is logged
   and disabled, the server keeps running.
 - **Tests:** unit test of the registry; `stability-e2e.js` still passes.
+- **Status:** done 2026-12-01. What was built:
+  - `plugins/service.hpp` (§4), `plugins/registry.hpp` + `registry.cpp`, start/stop in `main.cpp`.
+  - The test plugin (`test_service.cpp`, CMake option `LIVEPLAY_TEST_SERVICE_PLUGIN`, off by default). It is a
+    worker thread and nothing else. `LIVEPLAY_TEST_SERVICE=throw-create|throw-start|throw-stop` makes it fail on
+    purpose.
+
+  Test results:
+  - `service_registry_test` (70 checks) passes under MSVC `/W4` with no warnings, and under GCC 15.2 in WSL with
+    ASan+UBSan and with TSan. The one TSan-build warning is pre-existing, in `logger.cpp`.
+  - All 13 planted bugs were caught. The first run missed one: a `stop()` that detached its thread instead of
+    joining it. The test plugin's thread now logs "finished" as its last act, after a short wind-down, and the
+    tests require that line before "joined".
+  - `service-plugins-e2e.js` (34 checks: zero plugins, one plugin, and a throw in create/start/stop) passes on
+    Windows. A planted bug (plugins stopped after the control server) turned two of its checks red.
+  - `stability-e2e.js` passes against both builds; `events-e2e.js` passes against the test-plugin build.
+
+  Until WP3, `main.cpp` hands plugins an `UnavailableApiClient`: every call answers status 0 with "not
+  available", and `auth_required()` is the user store's. WP3 replaces it with `api_client_local.cpp`.
+
+  Settings are `{}` until WP4 wires `ServerConfig`'s `osc` object into `start_all`'s settings source and
+  `apply_config`.
+
+  Not verified: macOS (Clang), and the e2e on Linux.
 
 ### WP3 (Core): ApiClient, virtual sessions, service principal
 
