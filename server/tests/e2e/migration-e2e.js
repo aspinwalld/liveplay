@@ -30,7 +30,16 @@
 //      out the HOUSE (masters 0/1). Re-PUTting the migrated document reports
 //      nothing; a renamed Main keeps its name.
 //
+//   6. Bus numbers (OSC D-26): a 2.6 show, which has none, is numbered in
+//      mixer order with the role holders left unnumbered, and that is not a
+//      migration; a numbered show round-trips without a rebuild; numbers
+//      survive a renumber, a reorder, a save and a reload; a hand-edited
+//      file's duplicate and bad numbers are renumbered lowest-free.
+//
 // usage: node migration-e2e.js <port> <wavPath>
+const fs   = require('fs');
+const os   = require('os');
+const path = require('path');
 const WebSocket = require(require.resolve('ws', { paths: [process.cwd()] }));
 
 const PORT = process.argv[2] || '4630';
@@ -395,6 +404,116 @@ function patchRecorder(ws) {
      !!foh && foh.master === true && foh.name === 'FOH',
      JSON.stringify(foh && { name: foh.name, master: foh.master }));
   rec1.drain(); rec2.drain();
+
+  // ===== 6. Bus numbers on load (OSC D-26) ================================
+  // A 2.6 show carries no numbers. It is numbered along the rail — mixer
+  // order, not the order the file lists the buses in — and the role holders,
+  // which answer to master/preview, get none. Additive: nothing audible
+  // changes, so it is not reported as a migration.
+  const byId = bs => Object.fromEntries(bs.map(b => [b.id, b.number]));
+  const v26 = {
+    name: 'show-2-6', busSchema: 2,
+    buses: [
+      { id: 'master',  name: 'Master',  order: 1000000, master: true,  output: { type: 'output', target: 'Main Out' } },
+      { id: 'preview', name: 'Preview', order: 1000001, preview: true, output: { type: 'output', target: 'Preview Out' } },
+      { id: 'drums',   name: 'Drums',   order: 3, output: { type: 'bus', target: 'master' } },
+      { id: 'music',   name: 'Music',   order: 1, output: { type: 'bus', target: 'master' } },
+      { id: 'fx',      name: 'FX',      order: 2, output: { type: 'bus', target: 'master' } },
+    ],
+    items: [{ uuid: 'n-cue', type: 'audio', displayName: 'Numbered' }],
+  };
+  r = await rest('/api/project/document', { method: 'PUT', body: JSON.stringify(v26) });
+  await settle();
+  await sleep(300);
+  let nums = byId(await buses());
+  ok('6: a 2.6 show is numbered in mixer order',
+     nums.music === 1 && nums.fx === 2 && nums.drums === 3, JSON.stringify(nums));
+  ok('6: ...and its role holders have no number',
+     nums.master === null && nums.preview === null, JSON.stringify(nums));
+  ok('6: numbering is not reported as a migration',
+     r.status === 200 && !r.body.migration, `status ${r.status} ${JSON.stringify(r.body.migration || null)}`);
+  ok('6: ...nor broadcast as one', migratedFrames(rec1.drain()).length === 0 && migratedFrames(rec2.drain()).length === 0,
+     '(frames drained)');
+  let d6 = await doc();
+  ok('6: the document carries the numbers, and no number key on a role holder',
+     d6.buses.find(b => b.id === 'music').number === 1 && d6.buses.find(b => b.id === 'drums').number === 3 &&
+     !('number' in d6.buses.find(b => b.id === 'master')) && !('number' in d6.buses.find(b => b.id === 'preview')),
+     JSON.stringify(d6.buses.map(b => [b.id, b.number])));
+
+  // Round trip: the numbered document PUT back is the same show — no
+  // re-materialise (same strips), no migration, same numbers.
+  const strips6 = (await buses()).map(b => b.id + ':' + b.mixerId).sort().join('|');
+  const again6 = JSON.parse(JSON.stringify(d6));
+  delete again6.itemCount;
+  r = await rest('/api/project/document', { method: 'PUT', body: JSON.stringify(again6) });
+  await settle();
+  await sleep(300);
+  ok('6: a numbered show PUT back keeps its strips (nothing rebuilt)',
+     (await buses()).map(b => b.id + ':' + b.mixerId).sort().join('|') === strips6, strips6);
+  ok('6: ...its numbers, and reports no migration',
+     JSON.stringify(byId(await buses())) === JSON.stringify(nums) && !r.body.migration,
+     `${JSON.stringify(byId(await buses()))} ${JSON.stringify(r.body.migration || null)}`);
+
+  // Save and reload, after a renumber and a reorder: what is on disk is what
+  // comes back, and the rail moving did not move a number.
+  await rest('/api/buses/drums', { method: 'PATCH', body: JSON.stringify({ number: 7 }) });
+  await rest('/api/buses/drums', { method: 'PATCH', body: JSON.stringify({ order: 1 }) });
+  nums = byId(await buses());
+  ok('6: renumbered and reordered: Drums is 7 and first on the rail, the others unmoved',
+     nums.drums === 7 && nums.music === 1 && nums.fx === 2 &&
+     (await buses()).filter(b => !b.master && !b.preview).sort((a, b) => a.order - b.order)[0].id === 'drums',
+     JSON.stringify(nums));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'liveplay-numbers-'));
+  const showFile = path.join(tmp, 'numbers.liveplay').replace(/\\/g, '/');
+  r = await rest('/api/project/save', { method: 'POST', body: JSON.stringify({ path: showFile }) });
+  ok('6: the show saves', r.status === 200, `status ${r.status} ${JSON.stringify(r.body)}`);
+  let onDisk = null;
+  try { onDisk = JSON.parse(fs.readFileSync(showFile, 'utf8')); } catch { /* reported below */ }
+  ok('6: the file on disk carries the numbers',
+     !!onDisk && onDisk.buses.find(b => b.id === 'drums').number === 7 &&
+     onDisk.buses.find(b => b.id === 'music').number === 1 && !('number' in onDisk.buses.find(b => b.id === 'master')),
+     JSON.stringify(onDisk && onDisk.buses.map(b => [b.id, b.number])));
+  await rest('/api/project/document', { method: 'PUT', body: JSON.stringify({ name: 'elsewhere', items: [] }) });
+  await settle();
+  r = await rest('/api/project/load', { method: 'POST', body: JSON.stringify({ path: showFile }) });
+  await settle();
+  await sleep(300);
+  ok('6: numbers survive a save and a reload',
+     r.status === 200 && JSON.stringify(byId(await buses())) === JSON.stringify(nums),
+     `status ${r.status} ${JSON.stringify(byId(await buses()))}`);
+  rec1.drain(); rec2.drain();
+
+  // A hand-edited file: a number two buses claim stays with the first in
+  // mixer order; one that is not a whole number from 1 to 999 is ignored;
+  // a role holder may keep one it was given. Everything left without one is
+  // numbered lowest-free, in mixer order, around the numbers that stand.
+  const hand = {
+    name: 'hand-edited', busSchema: 2,
+    buses: [
+      { id: 'master',  name: 'Master',  order: 1000000, master: true, number: 1,
+        output: { type: 'output', target: 'Main Out' } },
+      { id: 'preview', name: 'Preview', order: 1000001, preview: true, output: { type: 'output', target: 'Preview Out' } },
+      { id: 'a', name: 'A', order: 1, number: 5,    output: { type: 'bus', target: 'master' } },
+      { id: 'b', name: 'B', order: 2, number: 5,    output: { type: 'bus', target: 'master' } },
+      { id: 'c', name: 'C', order: 3, number: 0,    output: { type: 'bus', target: 'master' } },
+      { id: 'd', name: 'D', order: 4, number: 'x',  output: { type: 'bus', target: 'master' } },
+      { id: 'e', name: 'E', order: 5, number: 1000, output: { type: 'bus', target: 'master' } },
+      { id: 'f', name: 'F', order: 6, number: 9,    output: { type: 'bus', target: 'master' } },
+      { id: 'g', name: 'G', order: 7,               output: { type: 'bus', target: 'master' } },
+    ],
+    items: [],
+  };
+  r = await rest('/api/project/document', { method: 'PUT', body: JSON.stringify(hand) });
+  await settle();
+  await sleep(300);
+  nums = byId(await buses());
+  const want = { master: 1, preview: null, a: 5, b: 2, c: 3, d: 4, e: 6, f: 9, g: 7 };
+  ok('6: a hand-edited file: duplicates and bad numbers renumbered lowest-free, the rest kept',
+     Object.entries(want).every(([id, n]) => nums[id] === n), `${JSON.stringify(nums)} (want ${JSON.stringify(want)})`);
+  const all6 = Object.values(nums).filter(n => n !== null);
+  ok('6: ...and every number is unique', new Set(all6).size === all6.length, JSON.stringify(all6));
+  rec1.drain(); rec2.drain();
+  fs.rmSync(tmp, { recursive: true, force: true });
 
   ws1.close();
   ws2.close();

@@ -598,6 +598,13 @@ static std::string_view bus_output_refusal_text(core::ProjectState::PatchBusResu
             return "a bus cannot send to the Preview bus";
         case PR::SendCycle:
             return "this send would create a cycle";
+        // Bus numbers (OSC D-26). The PATCH route words a clash itself, naming
+        // the bus that has the number; these are the fallbacks.
+        case PR::NumberInvalid:
+            static_assert(core::kMaxBusNumber == 999, "the wording below names the range");
+            return "number must be a whole number from 1 to 999";
+        case PR::NumberTaken:
+            return "another bus already has that number";
         default:
             return "the bus output was refused";
     }
@@ -609,6 +616,8 @@ static json bus_info_to_json(const core::ProjectState::BusInfo& b) {
     const char* kind = core::output_kind_name(b.def.output_kind);
     return json{
         {"id",       b.def.id},
+        // Stable, unlike `order` (OSC D-26); null on a role holder without one.
+        {"number",   core::bus_number_to_json(b.def)},
         {"name",     b.def.display_name},
         {"color",    b.def.color},
         {"order",    b.def.order},
@@ -4208,8 +4217,22 @@ void ControlServer::install_routes() {
             try {
                 using PR = core::ProjectState::PatchBusResult;
                 std::string materialised;
-                const auto r = state_.patch_bus(id, json::parse(req.body), &materialised);
+                const json body = json::parse(req.body);
+                const auto r = state_.patch_bus(id, body, &materialised);
                 if (r == PR::NotFound) return json_err(404, "not found");
+                // A number that is not one is a bad request; one another bus
+                // has is a refusal, worded with that bus's name so the
+                // operator knows which to renumber first (OSC D-26).
+                if (r == PR::NumberInvalid) return json_err(400, bus_output_refusal_text(r));
+                if (r == PR::NumberTaken) {
+                    for (const auto& b : state_.list_buses()) {
+                        if (b.def.id == id || !body.contains("number") ||
+                            body["number"] != b.def.number) continue;
+                        return json_err(409, std::format("bus number {} is taken by '{}'",
+                                                         b.def.number, b.def.display_name));
+                    }
+                    return json_err(409, bus_output_refusal_text(r));
+                }
                 if (r != PR::Ok) return json_err(409, bus_output_refusal_text(r));
                 broadcast_doc_patch(json{
                     {"type", "doc_patch"}, {"op", "buses_patched"},
@@ -4249,6 +4272,29 @@ void ControlServer::install_routes() {
                 auto j = json::parse(req.body);
                 if (!state_.set_bus_pan_live(id, j.value("pan", 0.0f)))
                     return json_err(404, "not found");
+                return json_ok(json({{"ok", true}}));
+            } catch (const std::exception& e) { return json_err(400, e.what()); }
+        });
+
+    // Live send level while a send fader moves (OSC D-23): one send of this
+    // bus, by its destination bus id, re-issued in place with no gap. No
+    // document write, no broadcast — the caller PATCHes the settled `sends`
+    // once the fader is at rest, as for /pan. The same engine path an event's
+    // send fade steps through (Host::set_bus_live "send").
+    // Unlike /pan, the level is required: a body without one must not read as
+    // "send at unity", the way /api/master/gain refuses a body with no level.
+    CROW_ROUTE(app, "/api/buses/<string>/send").methods(crow::HTTPMethod::Post)
+        ([this](const crow::request& req, std::string id){
+            try {
+                const auto j = json::parse(req.body);
+                if (!j.is_object() || !j.contains("id") || !j["id"].is_string() ||
+                    j["id"].get<std::string>().empty())
+                    return json_err(400, "body needs the destination bus \"id\" of the send");
+                if (!j.contains("levelDb") || !j["levelDb"].is_number())
+                    return json_err(400, "body needs a numeric \"levelDb\"");
+                if (!state_.set_bus_send_live(id, j["id"].get<std::string>(),
+                                              j["levelDb"].get<float>()))
+                    return json_err(404, "not found: no such bus, or it has no send to that bus");
                 return json_ok(json({{"ok", true}}));
             } catch (const std::exception& e) { return json_err(400, e.what()); }
         });

@@ -3647,6 +3647,7 @@
       "response": [
         {
           "id": "master",
+          "number": null,
           "name": "Master",
           "color": "",
           "order": 0,
@@ -3710,6 +3711,7 @@
       "request": null,
       "response": {
         "id": "master",
+        "number": null,
         "name": "Master",
         "color": "",
         "order": 0,
@@ -3888,7 +3890,7 @@
       "response": {
         "ok": true
       },
-      "notes": "Path: bus id. Applies/persists into the in-memory project; use project/save for disk. Invalid targets, cycles or role changes: 409. Sends array replaces all sends. Broadcasts buses_patched; materializing a present hardware name can also emit outputs_changed.",
+      "notes": "Path: bus id. Applies/persists into the in-memory project; use project/save for disk. Invalid targets, cycles or role changes: 409. Sends array replaces all sends. number renumbers the bus; one another bus has is refused, never swapped. Broadcasts buses_patched; materializing a present hardware name can also emit outputs_changed.",
       "errors": [
         [
           "404",
@@ -3896,7 +3898,11 @@
         ],
         [
           "409",
-          "Invalid bus target, role constraint or routing cycle; reason in error."
+          "Invalid bus target, role constraint, routing cycle, or a number another bus has (\"bus number 3 is taken by 'Drums'\"); reason in error."
+        ],
+        [
+          "400",
+          "number must be a whole number from 1 to 999."
         ],
         [
           "400",
@@ -4363,6 +4369,60 @@
         ]
       ],
       "sourceLine": 3373
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/buses/<string>/send",
+      "title": "Adjust a live send level",
+      "category": "Buses, DSP and outputs",
+      "auth": "Operator",
+      "apiToken": "Yes",
+      "fields": [
+        [
+          "id",
+          "string",
+          "Yes",
+          "-",
+          "Destination bus id of one of this bus's sends."
+        ],
+        [
+          "levelDb",
+          "number (dB)",
+          "Yes",
+          "-",
+          "Clamped -120..12, as a stored send. Required: a missing level is refused rather than read as unity."
+        ]
+      ],
+      "request": {
+        "id": "foldback",
+        "levelDb": -12
+      },
+      "response": {
+        "ok": true
+      },
+      "notes": "Path: bus id. Moves one existing send's level in the engine while a fader moves, re-issued in place so it changes without a gap. Does not persist or broadcast: PATCH the bus's sends with the settled level afterwards to store it, as for pan. Tap point and destination are unchanged; to add, remove or re-tap a send, PATCH sends.",
+      "errors": [
+        [
+          "404",
+          "not found: no such bus, or it has no send to that bus"
+        ],
+        [
+          "400",
+          "Body without a destination id or a numeric levelDb, or a handler exception (JSON parsing, type conversion); message varies."
+        ]
+      ],
+      "sourceLine": 4286,
+      "relatedSchemas": [
+        "BusSend"
+      ],
+      "links": [
+        [
+          "Update bus settings",
+          "#http-patch-api-buses-string"
+        ]
+      ]
     },
     {
       "methods": [
@@ -6872,7 +6932,7 @@
     },
     {
       "name": "Bus",
-      "description": "GET includes all runtime fields below. PATCH accepts name/color/order/width/gainDb/mute/pan/dsp/output/sends plus role acquisition. Creation accepts only the fields listed on POST /api/buses.",
+      "description": "GET includes all runtime fields below. PATCH accepts number/name/color/order/width/gainDb/mute/pan/dsp/output/sends plus role acquisition. Creation accepts only the fields listed on POST /api/buses.",
       "fields": [
         [
           "id",
@@ -6880,6 +6940,13 @@
           "Read only",
           "Generated",
           "Stable bus identity."
+        ],
+        [
+          "number",
+          "integer or null",
+          "No",
+          "Lowest unused",
+          "Stable bus number, 1..999 and unique in the show: what control surfaces and OSC address the bus by. Unlike order it does not change when the rail is reordered. A new bus takes the lowest unused number; a show without numbers is numbered in mixer order when it loads. null on a role holder that has none (a bus keeps its number when it takes a role; a holder without one gets the lowest unused when it hands the role on). Saved in the show only when set; LivePlay 2.6 ignores it. PATCH renumbers: 400 unless a whole number 1..999, 409 if another bus has it (the error names that bus). Ignored on POST."
         ],
         [
           "name, color",
@@ -7815,7 +7882,7 @@
           "object[]",
           "Yes",
           "-",
-          "Bus subset: id/name/color strings, order/width integers, gainDb number, mute/pfl/bound/master/preview booleans, masters pair or null, output BusOutput, sends BusSend[]. monoCheck only on Preview."
+          "Bus subset: id/name/color strings, number integer or null, order/width integers, gainDb number, mute/pfl/bound/master/preview booleans, masters pair or null, output BusOutput, sends BusSend[]. monoCheck only on Preview."
         ],
         [
           "server",
@@ -9443,7 +9510,7 @@
           "op": "buses_patched",
           "buses": []
         },
-        "notes": "Re-fetch /api/buses for mixerId, bound, masters, PFL and item attribution; empty array here illustrates shape only. After an HTTP DSP PATCH, sockets receive doc_patch / buses_patched. Its buses array contains the complete stored bus collection, including bus.dsp, rather than a delta of the edited fields. It omits runtime mixerId, bound and pfl fields.",
+        "notes": "Re-fetch /api/buses for mixerId, bound, masters, PFL and item attribution; empty array here illustrates shape only. After an HTTP DSP PATCH, sockets receive doc_patch / buses_patched. Its buses array contains the complete stored bus collection, including bus.dsp, rather than a delta of the edited fields. It omits runtime mixerId, bound and pfl fields. Each stored bus carries its number when it has one (role holders may not).",
         "relatedSchemas": [
           "BusDsp"
         ],

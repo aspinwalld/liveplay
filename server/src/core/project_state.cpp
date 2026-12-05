@@ -5319,6 +5319,7 @@ json ProjectState::state_summary() const {
         const char* kind = output_kind_name(b.def.output_kind);
         json entry{
             {"id",      b.def.id},
+            {"number",  bus_number_to_json(b.def)},
             {"name",    b.def.display_name},
             {"color",   b.def.color},
             {"order",   b.def.order},
@@ -6004,6 +6005,19 @@ void ProjectState::load_buses_locked() {
             d.pan          = std::clamp(b.value("pan", 0.0f), -1.0f, 1.0f);
             d.master       = b.value("master", false);
             d.preview      = b.value("preview", false);
+            // Bus numbers (OSC D-26). Absent in every show written before
+            // 2.7, which number_buses_locked numbers in mixer order. One that
+            // is not a whole number in range is read as absent and the bus is
+            // numbered again, rather than the bus being dropped over it.
+            if (b.contains("number")) {
+                const json& n = b["number"];
+                const bool good = n.is_number_integer() && n.get<long long>() >= 1 &&
+                                  n.get<long long>() <= kMaxBusNumber;
+                if (good) d.number = n.get<int>();
+                else Logger::warn("bus '{}': ignoring number {} (a bus number is a whole number "
+                                  "from 1 to {}); it gets another", d.display_name,
+                                  n.dump().substr(0, 40), kMaxBusNumber);
+            }
             if (b.contains("dsp")) merge_bus_dsp(b["dsp"], d.dsp);
             ParsedOutput out;
             if (b.contains("output") && b["output"].is_object()) {
@@ -6308,6 +6322,12 @@ void ProjectState::load_buses_locked() {
 
     std::stable_sort(buses_.begin(), buses_.end(), by_order);
 
+    // Bus numbers (OSC D-26), now that every bus exists, the roles are settled
+    // and the list is in mixer order. Not counted as a migration: nothing
+    // audible changes, and every show from before 2.7 would otherwise open
+    // with a banner about it.
+    number_buses_locked();
+
     // Aux sends (M1), now that every bus exists and the roles are settled —
     // none of the questions a send has to answer could be asked while the list
     // was still being built. The API refuses an illegal send before it is ever
@@ -6437,6 +6457,42 @@ void ProjectState::migrate_device_overrides_locked(BusMigrationSummary& summary)
     }
 }
 
+int ProjectState::lowest_free_bus_number_locked() const {
+    std::vector<bool> taken(kMaxBusNumber + 1, false);
+    for (const auto& b : buses_)
+        if (b.number >= 1 && b.number <= kMaxBusNumber) taken[b.number] = true;
+    for (int n = 1; n <= kMaxBusNumber; ++n)
+        if (!taken[n]) return n;
+    return 0;
+}
+
+void ProjectState::number_buses_locked() {
+    // Duplicates first, so the numbers handed out below never collide with
+    // one about to be dropped. The first bus in mixer order keeps a number
+    // two buses claim; only a hand-edited file can have two.
+    std::unordered_set<int> seen;
+    for (auto& b : buses_) {
+        if (b.number <= 0 || seen.insert(b.number).second) continue;
+        Logger::warn("bus '{}' has number {}, which an earlier bus already has; it gets another",
+                     b.display_name, b.number);
+        b.number = 0;
+    }
+    // Lowest free, in mixer order: a show from before numbers is numbered
+    // 1, 2, 3 ... along the rail, and a gap left by a hand edit is filled
+    // before the list grows. Role holders answer to their role word instead.
+    int assigned = 0;
+    for (auto& b : buses_) {
+        if (b.number > 0 || b.master || b.preview) continue;
+        b.number = lowest_free_bus_number_locked();
+        if (b.number == 0) {
+            Logger::warn("bus '{}' has no number: all {} are taken", b.display_name, kMaxBusNumber);
+            continue;
+        }
+        ++assigned;
+    }
+    if (assigned > 0) Logger::info("numbered {} bus(es) in mixer order", assigned);
+}
+
 void ProjectState::sanitise_bus_sends_locked(BusMigrationSummary& summary) {
     // In list order, and one send at a time, because the answer to "would this
     // close a loop" depends on the sends already kept. Validating them all
@@ -6523,7 +6579,7 @@ void ProjectState::write_buses_to_document_locked() {
     json arr = json::array();
     for (const auto& b : buses_) {
         const char* kind = output_kind_name(b.output_kind);
-        arr.push_back(json{
+        json entry{
             {"id",      b.id},
             {"name",    b.display_name},
             {"color",   b.color},
@@ -6537,7 +6593,12 @@ void ProjectState::write_buses_to_document_locked() {
             {"dsp",     bus_dsp_to_json(b.dsp)},
             {"output",  json{{"type", kind}, {"target", b.output_target}}},
             {"sends",   bus_sends_to_json(b)},
-        });
+        };
+        // Only when there is one (OSC D-26): a role holder without a number
+        // writes nothing rather than a 0 or a null a reader has to know about.
+        // Additive, so no busSchema bump: LivePlay 2.6 ignores the key.
+        if (b.number > 0) entry["number"] = b.number;
+        arr.push_back(std::move(entry));
     }
     document_["buses"] = std::move(arr);
     // Version marker for the bus era, deliberately top-level: document_["buses"]
@@ -7586,6 +7647,13 @@ std::optional<BusDef> ProjectState::create_bus(const json& spec, PatchBusResult*
         for (const auto& b : buses_)
             if (!b.master && !b.preview) max_order = std::max(max_order, b.order);
         d.order = spec.value("order", max_order + 1);
+        // The lowest number no bus has (OSC D-26), so deleting bus 2 and
+        // creating one gives the new bus 2. A `number` in the spec is not
+        // read: creation always numbers, and PATCH renumbers.
+        d.number = lowest_free_bus_number_locked();
+        if (d.number == 0)
+            Logger::warn("create_bus: '{}' has no number: all {} are taken",
+                         d.display_name, kMaxBusNumber);
         buses_.push_back(d);
         std::stable_sort(buses_.begin(), buses_.end(),
                          [](const BusDef& a, const BusDef& b) { return a.order < b.order; });
@@ -7735,6 +7803,18 @@ ProjectState::PatchBusResult ProjectState::apply_bus_patch(const std::string& id
     }
     if (take_master && take_preview) return PatchBusResult::RoleConflict;
 
+    // Renumbering (OSC D-26). Only a whole number in range; whether another
+    // bus has it is asked under the lock below, with the other checks, so a
+    // clash leaves the bus exactly as it was.
+    int new_number = 0;
+    if (patch.contains("number")) {
+        const json& n = patch["number"];
+        if (!n.is_number_integer() || n.get<long long>() < 1 ||
+            n.get<long long>() > kMaxBusNumber)
+            return PatchBusResult::NumberInvalid;
+        new_number = n.get<int>();
+    }
+
     // Aux sends (M1). The whole list, not a delta: a send has no identity the
     // caller could address apart from its destination, and "here is what this
     // bus sends to now" is both what the UI has and what leaves no room for a
@@ -7762,6 +7842,11 @@ ProjectState::PatchBusResult ProjectState::apply_bus_patch(const std::string& id
         const BusDef* self = nullptr;
         for (const auto& b : buses_) if (b.id == id) { self = &b; break; }
         if (!self) return PatchBusResult::NotFound;
+
+        if (new_number > 0) {
+            for (const auto& b : buses_)
+                if (b.id != id && b.number == new_number) return PatchBusResult::NumberTaken;
+        }
 
         if (output_legacy) {
             new_target = master_bus_id_locked();
@@ -7908,9 +7993,17 @@ ProjectState::PatchBusResult ProjectState::apply_bus_patch(const std::string& id
     bool       sends_moved  = false;
     {
         std::lock_guard lock{mutex_};
+        // Asked again: the lock was let go above (the output map is saved
+        // outside it), and two renumbers racing to the same free number must
+        // not both land. Before anything below has moved.
+        if (new_number > 0) {
+            for (const auto& b : buses_)
+                if (b.id != id && b.number == new_number) return PatchBusResult::NumberTaken;
+        }
         for (auto& b : buses_) {
             if (b.id != id) continue;
             found = true;
+            if (new_number > 0)           b.number       = new_number;
             if (patch.contains("name"))   b.display_name = patch.value("name", b.display_name);
             if (patch.contains("color"))  b.color        = patch.value("color", b.color);
             if (patch.contains("order")) {
@@ -7959,6 +8052,20 @@ ProjectState::PatchBusResult ProjectState::apply_bus_patch(const std::string& id
         }
         if (take_preview) {
             for (auto& b : buses_) if (b.id != id) b.preview = false;
+        }
+        // The previous holder is an ordinary bus again, and every ordinary bus
+        // has a number (OSC D-26). One it had before taking the role is still
+        // its own; one that never had any — the synthesised Master or Preview
+        // — gets the lowest free, as a new bus would. Nobody else's number
+        // moves, the new holder's included.
+        for (const std::string* old : {&old_master_id, &old_preview_id}) {
+            if (old->empty()) continue;
+            for (auto& b : buses_) {
+                if (b.id != *old || b.number > 0 || b.master || b.preview) continue;
+                b.number = lowest_free_bus_number_locked();
+                Logger::info("patch_bus: '{}' handed on its role and is bus {} now",
+                             b.display_name, b.number);
+            }
         }
         if (order_moved) {
             // A reorder is a drop onto the rail (D31): the moved bus takes the

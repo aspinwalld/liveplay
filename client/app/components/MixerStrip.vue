@@ -30,6 +30,33 @@
          grip is the only part of the strip a drag starts from: a pointer-down
          anywhere else is a fader, a knob or a button, and must stay one. -->
     <div class="strip__head">
+      <!-- The bus number (OSC D-26): what a control surface and an OSC
+           address call this bus, and unlike the rail position it does not
+           move when the strip is dragged. Outside the grip, so a
+           double-click here renumbers instead of starting a drag. A role
+           holder without one shows nothing: it answers to its role. -->
+      <input
+        v-if="renumbering"
+        ref="numberInput"
+        class="strip__numinput"
+        type="number"
+        min="1"
+        max="999"
+        :value="bus.number ?? ''"
+        :aria-label="t('mixer.busNumber')"
+        @click.stop
+        @mousedown.stop
+        @keyup.enter="commitRenumber"
+        @keyup.esc="renumbering = false"
+        @blur="commitRenumber"
+      />
+      <span
+        v-else-if="bus.number != null"
+        class="strip__number"
+        :class="{ 'strip__number--warn': numberError }"
+        :title="numberError || t('mixer.busNumberHint', { number: bus.number })"
+        @dblclick.stop="startRenumber"
+      >{{ bus.number }}</span>
       <span
         class="strip__grip"
         :class="{ 'strip__grip--fixed': bus.master || bus.preview }"
@@ -220,8 +247,10 @@
       :open="menuOpen"
       :x="menuPos.x"
       :y="menuPos.y"
+      renumber
       @close="menuOpen = false"
       @rename="startRename"
+      @renumber="startRenumber"
       @color="onPickColor"
       @open="$emit('open', bus.id)"
       @set-master="$emit('set-role', bus.id, 'master')"
@@ -336,6 +365,7 @@ const panLabel = computed(() => {
 onBeforeUnmount(() => {
   if (settle) clearTimeout(settle);
   if (panSettle) clearTimeout(panSettle);
+  if (numberErrorTimer) clearTimeout(numberErrorTimer);
 });
 
 // Inline rename: double-click on the name, or Rename in the menu. Every bus
@@ -357,6 +387,57 @@ function commitRename() {
 
 function onPickColor(color: string) {
   emit('patch', props.bus.id, { color });
+}
+
+// Renumbering (OSC D-26): double-click the number, or Renumber in the menu.
+// Patched here rather than emitted up, like the output picker, because the
+// server can refuse it — another bus has that number — and the refusal, which
+// names that bus, belongs on this strip: the number turns amber and says why
+// until the operator tries again or six seconds pass. A refused number
+// changes nothing, so nothing is saved.
+const renumbering = ref(false);
+const numberInput = ref<HTMLInputElement | null>(null);
+const numberError = ref('');
+let   numberErrorTimer: ReturnType<typeof setTimeout> | null = null;
+
+function setNumberError(msg: string) {
+  numberError.value = msg;
+  if (numberErrorTimer) clearTimeout(numberErrorTimer);
+  numberErrorTimer = msg ? setTimeout(() => { numberError.value = ''; }, 6000) : null;
+}
+
+// The server's `{"error":"..."}` out of the Error rest() throws
+// (`"<status> <statusText> — <raw body>"`), as BusOutputSelect reads it.
+function serverErrorText(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const body = msg.slice(msg.indexOf('—') + 1).trim();
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed && typeof parsed.error === 'string') return parsed.error;
+  } catch { /* not JSON; fall through */ }
+  return body || msg;
+}
+
+async function startRenumber() {
+  if (props.bus.number == null) return;
+  renumbering.value = true;
+  await nextTick();
+  numberInput.value?.select();
+}
+async function commitRenumber() {
+  if (!renumbering.value) return;
+  renumbering.value = false;
+  const raw = numberInput.value?.value?.trim() ?? '';
+  if (!raw) return;
+  const next = Number(raw);
+  if (next === props.bus.number) return;
+  try {
+    await server.patchBus(props.bus.id, { number: next });
+    void useProject().saveProject();
+    setNumberError('');
+  } catch (err) {
+    setNumberError(serverErrorText(err));
+  }
 }
 
 // Mute goes to the engine first so it takes effect on the click rather than
@@ -501,6 +582,46 @@ function onGripDown(e: PointerEvent) {
   user-select: none;
 }
 .strip__grip--fixed { cursor: default; }
+/* The bus number: the one figure on the strip that names it to a control
+   surface, so it reads as a label — bold, in the primary text colour — rather
+   than as the secondary width readout beside it. */
+.strip__number {
+  flex: 0 0 auto;
+  min-width: 14px;
+  margin-right: 3px;
+  padding: 0 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  color: var(--color-text-primary);
+  background: var(--color-background);
+  border-radius: 2px;
+  cursor: text;
+  user-select: none;
+}
+/* A refused renumber: amber, with the server's reason in the tooltip, the
+   way the output picker shows its refusals. */
+.strip__number--warn { color: #fff; background: var(--color-warning); }
+.strip__numinput {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 14px;
+  margin-right: 3px;
+  padding: 0 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-text-primary);
+  background: var(--color-surface);
+  border: 1px solid var(--color-accent);
+  border-radius: 2px;
+  /* No spinner: it would eat the whole field at this size. */
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.strip__numinput::-webkit-outer-spin-button,
+.strip__numinput::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .strip__grip .material-symbols-rounded { font-size: 14px; }
 .strip__width {
   font-family: var(--font-mono);

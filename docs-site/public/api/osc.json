@@ -135,6 +135,7 @@
     "PATCH /api/buses/<string>": { "status": "curated" },
     "DELETE /api/buses/<string>": { "status": "tunnel" },
     "POST /api/buses/<string>/pan": { "status": "internal", "reason": "Live path of /liveplay/bus/<bus>/pan while it moves (D-15)" },
+    "POST /api/buses/<string>/send": { "status": "internal", "reason": "Live path of /liveplay/bus/<bus>/send/<dest>/level and /fader while they move (D-15, D-23)" },
     "POST /api/buses/<string>/dsp": { "status": "internal", "reason": "Live path of /liveplay/bus/<bus>/dsp/… while it moves (D-15)" },
     "POST /api/buses/<string>/pfl": { "status": "curated" },
     "POST /api/buses/pfl/clear": { "status": "curated" },
@@ -1410,7 +1411,7 @@
       "handler": "bus.field",
       "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "patch:buses_patched"],
       "since": "2.7.0",
-      "doc": "Stable bus number; unique; added in WP4b (D-26)"
+      "doc": "Stable bus number 1..999, unique; a role holder may have none (null in the API); a clash is refused; added in WP4b (D-26)"
     },
     {
       "address": "/liveplay/bus/<bus>/name",
@@ -1552,7 +1553,7 @@
       "continuous": true,
       "field": "sends[].levelDb",
       "handler": "bus.send_level",
-      "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "patch:buses_patched"],
+      "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "patch:buses_patched", "POST /api/buses/<string>/send"],
       "since": "2.7.0",
       "doc": "Live while moving via POST /api/buses/<id>/send (WP4b, D-23)"
     },
@@ -1566,7 +1567,7 @@
       "continuous": true,
       "field": "sends[].levelDb",
       "handler": "bus.send_fader",
-      "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "patch:buses_patched"],
+      "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "patch:buses_patched", "POST /api/buses/<string>/send"],
       "since": "2.7.0"
     },
     {

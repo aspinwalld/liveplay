@@ -88,10 +88,12 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 | `server/CMakeLists.txt` | 1, 2, 3, 4, 5 | New targets; embed `osc.json`; tests |
 | `server/include/liveplay/events/osc.hpp`, `server/src/events/osc.cpp` | 1 | Become thin forwards to `liveplay/osc/codec.hpp`; event plugins must behave identically |
 | `server/src/main.cpp` | 2, 3, 4 | Start service plugins after `ControlServer::start()`, stop them before it stops (2); hand them the real `ApiClient` (3); their settings source, and the registry to the control server (4) |
-| `server/include/liveplay/net/control_server.hpp`, `server/src/net/control_server.cpp` | 3, 4 | Virtual sessions; WS-command entry without a socket; `GET /api/osc/status` |
+| `server/include/liveplay/net/control_server.hpp`, `server/src/net/control_server.cpp` | 3, 4, 4b | Virtual sessions; WS-command entry without a socket; `GET /api/osc/status`; `POST /api/buses/<id>/send` and bus `number` in the bus routes (4b) |
 | `server/include/liveplay/core/user_store.hpp`, `server/src/core/user_store.cpp` | 3 | In-memory service principal |
 | `server/include/liveplay/core/server_config.hpp`, `server/src/core/server_config.cpp` | 4 | Structured `osc` object; live apply |
-| `docs-site/public/api/reference.json` | 4 | Catalog the new routes (`check-api-reference.mjs` requires it) |
+| `server/include/liveplay/core/project_state.hpp`, `server/src/core/project_state.cpp` | 4b | Bus `number` only (see "must not be touched") |
+| `client/app/components/MixerStrip.vue`, `BusMenu.vue`, `client/app/types/project.ts`, `client/locales/*.json`, `client/tests/mixer-regression-tests.js` | 4b | The number on the strip; Renumber in the strip menu |
+| `docs-site/public/api/reference.json` | 4, 4b | Catalog the new routes (`check-api-reference.mjs` requires it) |
 | `client/app/components/SettingsPane*.vue`, `client/locales/*.json`, `client/tests/settings-form-placement-tests.js` | 11 | Settings > OSC |
 | `.github/workflows/*.yml` | 12 | One job running the Node checks, added at the end of the OSC work (D-32); **ask the user first** |
 | `docs/README.md`, `docs-site/app/data/releases.ts` | 12 | Index entry, 2.7 notes |
@@ -899,6 +901,76 @@ its own commit/PR).
   order; LivePlay 2.6 opens a 2.7 show (ignoring `number`).
 - **Tests:** extend `sends-e2e.js` (live send audible, not saved), `roles-e2e.js` (role moves don't change
   numbers; `master` resolves to the role holder), `migration-e2e.js` (numbering on load).
+- **Status:** done 2026-12-05. What was built (choices for review: D-35):
+  - `POST /api/buses/<id>/send {id, levelDb}` calls `ProjectState::set_bus_send_live`, the path
+    `Host::set_bus_live("send")` already used. It writes nothing to the document and broadcasts nothing. An unknown
+    bus, or a send the bus doesn't have, is 404. A body without `id` or a numeric `levelDb` is 400: a missing level
+    is not read as unity.
+  - `BusDef::number` (0 = none; 1..`kMaxBusNumber` = 999):
+    - On load, `number_buses_locked` runs once the roles are settled and the list is in mixer order. It drops
+      duplicates (the first bus in mixer order keeps the number), then gives each bus that holds no role and has no
+      number the lowest free one. This is not counted as a migration.
+    - `create_bus` gives the lowest free number.
+    - `PATCH {number}` renumbers. Anything but a whole number 1..999 is 400. A number another bus has is 409
+      ("bus number 3 is taken by 'Drums'"), checked under the lock before anything moves and again after the lock
+      is retaken.
+    - A holder that hands on its role with no number gets the lowest free one. Every other number stays as it is.
+    - The number is written to the file only when set. `GET /api/buses`, `GET /api/buses/<id>`, `summary.buses[]`
+      and `buses_patched` carry it (`null` for none).
+  - Desktop:
+    - The number sits at the left of the strip header.
+    - Double-clicking it, or Renumber in the strip menu, opens a number field. Enter or leaving the field commits;
+      Esc cancels. The bus is patched, then the show is saved.
+    - A refusal turns the number amber, with the server's reason as its tooltip, for 6 s. Nothing is saved.
+    - Role holders without a number show none and have no Renumber. The channel view has no Renumber.
+    - Four new strings in all 21 locales.
+  - `reference.json`: the new route, `Bus.number`, the PATCH errors, the bus examples, `StateSummary` and the
+    `buses_patched` notes. `osc.json`: the route is `internal` and covers the send `level`/`fader` leaves, and the
+    `…/number` doc states the rules.
+
+  Test results:
+  - `roles-e2e.js` (95 checks, 25 new), `sends-e2e.js` (45, 12 new) and `migration-e2e.js` (70, 13 new) pass. The
+    live send at -12 dB is measured 12.0 dB down and is neither saved nor broadcast. The settled PATCH lands with
+    no jump in level.
+  - LivePlay 2.6.0's server (the installed one, scratch port and data) opens a 2.7 show with every bus, name,
+    order, role, output and send intact, ignores `number` and reports no migration (8 checks).
+  - The client test (`mixer-regression-tests.js`) runs `MixerStrip.vue`'s own script:
+    - a free number is patched, then saved;
+    - a refused number saves nothing and shows the server's reason;
+    - the same number, or an empty field, sends nothing;
+    - a role holder without a number opens nothing.
+  - A headless browser on the built client against a scratch server (15 checks):
+    - numbers 1, 2, 107 (on a mono strip) and 999 fit without overflow;
+    - the double-click, the menu entry, Esc and a refusal naming the other bus all work;
+    - no console errors.
+  - `nuxt generate`, `check-api-reference.mjs`, `check-osc-map.mjs` (209 entries) and its test pass.
+  - 20 of 20 planted bugs caught: 16 in `project_state.cpp` and `control_server.cpp` (each rebuilt and run
+    against the suites named for it), 4 in `MixerStrip.vue`'s renumbering, caught by the client test.
+  - The six server files that see `project_state.hpp` compile under GCC 15.2 in WSL (`-fsyntax-only`, the
+    server's own warning flags) with no warning that HEAD doesn't already have. MSVC builds both trees with
+    none; CTest (21 suites) passes.
+  - Unchanged and passing:
+    - `busbus-e2e.js` (27), `pfl-e2e.js` (49), `liveplay-plugin-e2e.js` (24, its send fades take the same engine
+      path), `preview-sends-e2e.js`, `materialise-skip.js` (6) and `audit-fixes-e2e.js` (51);
+    - `settings-registry-e2e.js` (38), `server-config-e2e.js` (78 plain, 86 with the test plugin) and
+      `stability-e2e.js` (19).
+
+  Found on the way:
+  - A show saved by LivePlay 2.6 loses the numbers: 2.6 drops keys it doesn't know. On the next load 2.7 numbers
+    it again in mixer order. Nothing 2.7 can do; worth a line in the 2.7 notes (WP12).
+  - `sourceLine` in `reference.json` is stale for most routes and nothing checks it. The new route has its real
+    line.
+  - Touched beyond this WP's list:
+    - `BusMenu.vue`, the strip menu that the overview's open question named;
+    - `client/tests/mixer-regression-tests.js`, for the client test;
+    - the e2e README.
+  - The §5.3 matrix was not regenerated (it may lag, as after WP4).
+
+  Left for later WPs:
+  - WP9: the "saved once at rest" half of the acceptance is the OSC side's settle PATCH (D-15). This WP gives it
+    the route and shows the settled PATCH lands without a jump.
+  - WP6/WP7: `<bus>` resolves through `number` in `GET /api/buses`; `master`/`preview` through the role flags.
+  - Not verified: macOS (Clang), and the e2e suites on Linux.
 
 ### WP5: Network layer
 

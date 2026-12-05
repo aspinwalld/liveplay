@@ -396,6 +396,15 @@ export interface BusSend {
 
 export interface Bus {
   id: string;
+  /**
+   * The bus's number (OSC D-26): what an operator, a control surface and an
+   * OSC address call it (`/liveplay/bus/3/...`). Unlike `order`, it stays put
+   * when the rail is rearranged. 1..999, unique in the show; null on a role
+   * holder that has none (it answers to master/preview). Changed with
+   * PATCH {number}; a number another bus has is refused (409). Absent from a
+   * server older than 2.7.
+   */
+  number?: number | null;
   name: string;
   color: string;
   order: number;

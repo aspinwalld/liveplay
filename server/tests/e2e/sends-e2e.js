@@ -12,6 +12,10 @@
 // it — so it is checked with a real fader move and real meters, not by reading
 // back what was stored.
 //
+// Section 2b covers the live send route (OSC WP4b, D-23):
+// POST /api/buses/<id>/send is heard while a send fader moves, writes and
+// broadcasts nothing, and the settled PATCH is what saves the level.
+//
 // usage: node sends-e2e.js <port> <wavPath>
 const WebSocket = require(require.resolve('ws', { paths: [process.cwd()] }));
 
@@ -162,6 +166,71 @@ const setSends = (id, sends) => patchBus(id, { sends });
   ok('the source itself is untouched by its send level',
      Math.abs(m.peak(mSrc) - srcLvl) < 1.5,
      `${srcLvl.toFixed(1)} -> ${m.peak(mSrc).toFixed(1)} dBFS`);
+
+  // =========================================================================
+  // 2b. The live send route (OSC D-23): heard while it moves, never saved.
+  // =========================================================================
+  // POST /api/buses/<id>/send is what a send fader drives while it moves —
+  // an OSC fader, say — with one PATCH of the settled value once it stops.
+  // So the claims are: the level is HEARD at once, nothing is written (the
+  // stored send, the document and every other client stay where they were),
+  // and the PATCH afterwards is what saves it.
+  await setSends(SRC, [{ id: POST, levelDb: 0, tap: 'post' }]);
+  await sleep(SETTLE);
+  await measure(m, 900);
+  const liveUnity = m.peak(mPost);
+  const docBefore = JSON.stringify((await rest('/api/project')).body.buses);
+  const busFrames = [];
+  const onFrame = raw => {
+    let j; try { j = JSON.parse(raw); } catch { return; }
+    if (j.type === 'doc_patch' && j.op === 'buses_patched') busFrames.push(j);
+  };
+  ws.on('message', onFrame);
+  // A fader on its way down: a run of values 20 ms apart, as a surface sends
+  // them, ending at -12.
+  let liveOk = true;
+  for (let db = -1; db >= -12; db--) {
+    r = await rest(`/api/buses/${SRC}/send`, { method: 'POST', body: JSON.stringify({ id: POST, levelDb: db }) });
+    liveOk = liveOk && r.status === 200;
+    await sleep(20);
+  }
+  ok('the live send route accepts a moving fader', liveOk, `last HTTP ${r.status}`);
+  await sleep(SETTLE);
+  await measure(m, 900);
+  const liveCut = m.peak(mPost);
+  ok('a live send level is heard: -12 dB arrives 12 dB down',
+     Math.abs((liveUnity - liveCut) - 12) < 1.5,
+     `${liveUnity.toFixed(1)} -> ${liveCut.toFixed(1)} dBFS (${(liveUnity - liveCut).toFixed(1)} dB)`);
+  ok('...and is not saved: the stored send still reads 0 dB',
+     Math.abs((await bus(SRC)).sends[0].levelDb) < 0.01, JSON.stringify((await bus(SRC)).sends));
+  ok('...nor written into the document',
+     JSON.stringify((await rest('/api/project')).body.buses) === docBefore, '(the buses in GET /api/project)');
+  ok('...nor broadcast to other clients', busFrames.length === 0, `${busFrames.length} buses_patched frame(s)`);
+  ws.off('message', onFrame);
+  // The PATCH of the settled value is the save.
+  await setSends(SRC, [{ id: POST, levelDb: -12, tap: 'post' }]);
+  ok('the settled PATCH saves it', Math.abs((await bus(SRC)).sends[0].levelDb + 12) < 0.01,
+     JSON.stringify((await bus(SRC)).sends));
+  await sleep(SETTLE);
+  await measure(m, 900);
+  ok('...and the level heard does not jump when it lands',
+     Math.abs(m.peak(mPost) - liveCut) < 1.5, `${liveCut.toFixed(1)} -> ${m.peak(mPost).toFixed(1)} dBFS`);
+
+  // What the route refuses. 404 for a bus or a send that is not there; 400
+  // for a body that does not say which send or what level — a missing level
+  // must not read as unity.
+  r = await rest('/api/buses/no-such-bus/send', { method: 'POST', body: JSON.stringify({ id: POST, levelDb: -6 }) });
+  ok('the live send route: an unknown bus is 404', r.status === 404, `HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  r = await rest(`/api/buses/${SRC}/send`, { method: 'POST', body: JSON.stringify({ id: PRE, levelDb: -6 }) });
+  ok('the live send route: a send the bus does not have is 404', r.status === 404, `HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  r = await rest(`/api/buses/${SRC}/send`, { method: 'POST', body: JSON.stringify({ id: POST }) });
+  ok('the live send route: no level is 400, not unity', r.status === 400, `HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  r = await rest(`/api/buses/${SRC}/send`, { method: 'POST', body: JSON.stringify({ levelDb: -6 }) });
+  ok('the live send route: no destination is 400', r.status === 400, `HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  await sleep(SETTLE);
+  await measure(m, 900);
+  ok('...and a refused call moved nothing', Math.abs(m.peak(mPost) - liveCut) < 1.5,
+     `${liveCut.toFixed(1)} -> ${m.peak(mPost).toFixed(1)} dBFS`);
 
   // =========================================================================
   // 3 + 4. THE TAP POINT. Post follows the fader; pre does not.

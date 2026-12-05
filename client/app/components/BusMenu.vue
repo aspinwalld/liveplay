@@ -17,6 +17,14 @@
   <BusPopover :open="open" :x="x" :y="y" @close="$emit('close')">
     <ul class="bmenu" role="menu">
       <li><button class="bmenu__item" @click="act('rename')">{{ t('mixer.menuRename') }}</button></li>
+      <!-- The bus number (OSC D-26), edited in place on the strip — so only
+           where the opener can do that (`renumber` set: the strip), and not
+           on a role holder without one: it answers to its role. -->
+      <li v-if="renumber && bus.number != null">
+        <button class="bmenu__item" :title="t('mixer.renumberHint')" @click="act('renumber')">
+          {{ t('mixer.menuRenumber') }}
+        </button>
+      </li>
       <li>
         <button class="bmenu__item" @click="colorsOpen = !colorsOpen">
           <span>{{ t('mixer.menuColor') }}</span>
@@ -70,11 +78,14 @@ const props = defineProps<{
   open: boolean;
   x: number;
   y: number;
+  /** Offer Renumber: the opener edits the number in place (the strip does). */
+  renumber?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'rename'): void;
+  (e: 'renumber'): void;
   (e: 'color', color: string): void;
   (e: 'open'): void;
   (e: 'set-master'): void;
@@ -90,10 +101,11 @@ watch(() => props.open, () => { colorsOpen.value = false; });
 const roleName = computed(() =>
   props.bus.master ? t('mixer.roleMaster') : t('mixer.rolePreview'));
 
-function act(what: 'rename' | 'open' | 'set-master' | 'set-preview' | 'delete') {
+function act(what: 'rename' | 'renumber' | 'open' | 'set-master' | 'set-preview' | 'delete') {
   emit('close');
   switch (what) {
     case 'rename':      emit('rename'); break;
+    case 'renumber':    emit('renumber'); break;
     case 'open':        emit('open'); break;
     case 'set-master':  emit('set-master'); break;
     case 'set-preview': emit('set-preview'); break;

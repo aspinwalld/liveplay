@@ -21,6 +21,14 @@
 //   D. Moving the MASTER role re-wires masters 0/1: items with no busId fall
 //      back to the new holder, the house pair carries it, muting it silences
 //      the house, the old holder sits on a pool pair.        [safety (b)]
+//   N. Bus numbers (OSC WP4b, D-26), checked along the way: a fresh show's
+//      role holders have none and new buses count from 1; a deleted number is
+//      the next one given; no role move changes a number (the new holder
+//      keeps its own; an old holder that had none gets the lowest free);
+//      "master"/"preview" are whichever bus holds the role; a reorder moves
+//      no number; PATCH {number} renumbers, 409 naming the bus on a clash,
+//      400 for anything but 1..999, and buses_patched and the summary carry
+//      it. No audio needed for N, except the master-role move in D.
 //
 // Both safety assertions were confirmed to FAIL against a deliberately broken
 // build before being trusted (§2-6; see the R2 run log).
@@ -60,6 +68,8 @@ const mk      = async (name, extra = {}) =>
 const play    = uuid => rest(`/api/project/items/${uuid}/play`, { method: 'POST', body: '{}' });
 const stop    = uuid => rest(`/api/project/items/${uuid}/stop`, { method: 'POST', body: '{}' });
 const roles   = bs => JSON.stringify(bs.map(b => [b.id, b.master ? 'M' : '', b.preview ? 'P' : '', b.masters]));
+// Every bus's number (OSC D-26) by id, ids sorted so two snapshots compare as text.
+const numbers = bs => Object.fromEntries(bs.map(b => [b.id, b.number]).sort((a, b) => (a[0] < b[0] ? -1 : 1)));
 
 class Meters {
   constructor(ws) {
@@ -175,6 +185,13 @@ async function waitSilent(m, mixerId, floor = -60, maxMs = 20000) {
   ok('A: a bus->bus send reports masters:null',
      (await (async () => { const id = await mk('Send'); const b = await bus(id); await rest(`/api/buses/${id}`, { method: 'DELETE' }); return b; })()).masters === null,
      '(a fresh POST /api/buses defaults to a send into the master bus)');
+
+  // Bus numbers (OSC D-26). A fresh show's role holders answer to their role
+  // words and have none; the buses made since are numbered from 1.
+  ok('N: the role holders of a fresh show have no number',
+     M.number === null && P.number === null, `master ${M.number} preview ${P.number}`);
+  ok('N: the first two buses made are numbered 1 and 2',
+     bDev.number === 1 && bGhost.number === 2, `Dev ${bDev.number} Ghost ${bGhost.number}`);
   await rest(`/api/buses/${Ghost}`, { method: 'DELETE' });
 
   // =========================================================================
@@ -206,6 +223,9 @@ async function waitSilent(m, mixerId, floor = -60, maxMs = 20000) {
   // A bus that is fed by another cannot become the preview bus (the output is
   // given in the same PATCH so that RoleNeedsOutput cannot be the reason).
   const Fed    = await mk('Fed');
+  // Ghost was bus 2 and has gone; the next bus made takes the lowest free.
+  ok('N: deleting bus 2 and making a bus gives the new one 2',
+     (await bus(Fed)).number === 2, `Fed ${(await bus(Fed)).number}`);
   const Feeder = await mk('Feeder', { output: { type: 'bus', target: Fed } });
   ok('B: Feeder -> Fed was accepted', (await bus(Feeder)).output.target === Fed, JSON.stringify((await bus(Feeder)).output));
   r = await patch(Fed, { preview: true, output: { type: 'output', target: 'Preview Out' } });
@@ -222,6 +242,7 @@ async function waitSilent(m, mixerId, floor = -60, maxMs = 20000) {
   r = await patch(K, { master: true });
   ok('B: {master:true} on a bus-kind bus is 409 RoleNeedsOutput',
      is409(r, 'a bus must send to an output to hold the Master or Preview role'), show(r));
+  const numsBeforeMove = numbers(await buses());
   r = await patch(K, { preview: true, output: { type: 'output', target: 'Preview Out' } });
   ok('B: the same PATCH with output:{output,"Preview Out"} succeeds', r.status === 200, show(r));
   all = await buses();
@@ -229,8 +250,25 @@ async function waitSilent(m, mixerId, floor = -60, maxMs = 20000) {
      all.find(b => b.id === K).preview === true && all.find(b => b.id === P.id).preview === false &&
      all.filter(b => b.preview).length === 1 && all.filter(b => b.master).length === 1,
      roles(all));
+  // A role move changes no number (OSC D-26). K keeps its own while it holds
+  // the role, so a layout built on it still finds it; the stock preview bus,
+  // which never had one, is an ordinary bus now and gets the lowest free.
+  const numsAfterMove = numbers(all);
+  const free = n => !Object.values(numsBeforeMove).includes(n);
+  const lowestFree = [...Array(999).keys()].map(i => i + 1).find(free);
+  ok('N: a role move changes no bus\'s number, the new holder\'s included',
+     Object.entries(numsBeforeMove).every(([id, n]) => n === null || numsAfterMove[id] === n),
+     `${JSON.stringify(numsBeforeMove)} -> ${JSON.stringify(numsAfterMove)}`);
+  ok('N: the old holder, which had none, is given the lowest free number',
+     numsAfterMove[P.id] === lowestFree, `stock preview ${numsAfterMove[P.id]}, lowest free ${lowestFree}`);
+  ok('N: the bus that resolves as "preview" is the role holder, K',
+     (await preview()).id === K && (await preview()).number === numsBeforeMove[K],
+     `preview -> ${(await preview()).id} #${(await preview()).number}`);
   r = await patch(P.id, { preview: true });
   ok('B: the role moves back to the stock preview bus', r.status === 200 && (await preview()).id === P.id, show(r));
+  ok('N: ...and moving it back changes no number either',
+     JSON.stringify(numbers(await buses())) === JSON.stringify(numsAfterMove),
+     `${JSON.stringify(numsAfterMove)} -> ${JSON.stringify(numbers(await buses()))}`);
 
   // Routing rules.
   r = await patch(Feeder, { output: { type: 'bus', target: P.id } });
@@ -257,6 +295,7 @@ async function waitSilent(m, mixerId, floor = -60, maxMs = 20000) {
      `${show(r)} -> ${JSON.stringify((await bus(Legacy)).output)}`);
   // A reorder renumbers the rail densely (D31); the role holders keep theirs.
   const orderBefore = (await buses()).filter(b => !b.master && !b.preview).map(b => `${b.id}:${b.order}`);
+  const numsBeforeReorder = numbers(await buses());
   r = await patch(Legacy, { order: 1 });
   const rail = (await buses()).filter(b => !b.master && !b.preview).sort((a, b) => a.order - b.order);
   ok('B: PATCH {order} renumbers the rail 1..N with the moved bus where asked',
@@ -265,6 +304,50 @@ async function waitSilent(m, mixerId, floor = -60, maxMs = 20000) {
   ok('B: ...and the role holders keep their own sort keys',
      (await master()).order === M.order && (await preview()).order === P.order,
      `master ${(await master()).order} preview ${(await preview()).order}`);
+  // The point of a number rather than a position (OSC D-26): the rail moved,
+  // and every bus is still called what it was.
+  ok('N: a reorder changes no number',
+     JSON.stringify(numbers(await buses())) === JSON.stringify(numsBeforeReorder),
+     `${JSON.stringify(numsBeforeReorder)} -> ${JSON.stringify(numbers(await buses()))}`);
+
+  // Renumbering: PATCH {number}. Unique; a clash is refused, never swapped,
+  // and named; anything but a whole number from 1 to 999 is a bad request.
+  const patchFrames = [];
+  const onPatchFrame = raw => {
+    let j; try { j = JSON.parse(raw); } catch { return; }
+    if (j.type === 'doc_patch' && j.op === 'buses_patched') patchFrames.push(j);
+  };
+  ws.on('message', onPatchFrame);
+  const nDev = (await bus(Dev)).number, nFed = (await bus(Fed)).number;
+  r = await patch(Fed, { number: nDev });
+  ok('N: renumbering to a number another bus has is 409, naming that bus',
+     r.status === 409 && r.body && r.body.error === `bus number ${nDev} is taken by 'Dev'`, show(r));
+  r = await patch(Fed, { number: nDev, name: 'Fed renamed' });
+  ok('N: ...and a refused renumber changes nothing else in the same PATCH',
+     r.status === 409 && (await bus(Fed)).name === 'Fed' && (await bus(Fed)).number === nFed,
+     `${show(r)} -> ${(await bus(Fed)).name} #${(await bus(Fed)).number}`);
+  for (const bad of [0, -1, 1000, 2.5, '7', null, true]) {
+    r = await patch(Fed, { number: bad });
+    ok(`N: number ${JSON.stringify(bad)} is 400`, r.status === 400 &&
+       r.body && r.body.error === 'number must be a whole number from 1 to 999', show(r));
+  }
+  ok('N: ...and none of them moved it', (await bus(Fed)).number === nFed, `Fed #${(await bus(Fed)).number}`);
+  patchFrames.length = 0;
+  r = await patch(Fed, { number: 42 });
+  ok('N: renumbering to a free number is accepted', r.status === 200 && (await bus(Fed)).number === 42,
+     `${show(r)} -> #${(await bus(Fed)).number}`);
+  await sleep(300);
+  const sent = patchFrames.at(-1)?.buses?.find(b => b.id === Fed);
+  ok('N: ...and buses_patched carries the new number', sent?.number === 42, JSON.stringify(sent?.number));
+  const sum = (await rest('/api/state/summary')).body;
+  ok('N: ...and so does the state summary',
+     sum.buses?.find(b => b.id === Fed)?.number === 42 && sum.buses?.find(b => b.master)?.number === null,
+     JSON.stringify(sum.buses?.map(b => [b.id, b.number])));
+  r = await patch(Fed, { number: 42 });
+  ok('N: a bus may be "renumbered" to the number it has', r.status === 200, show(r));
+  r = await patch(Fed, { number: nFed });
+  ok('N: ...and its old number was free again', r.status === 200 && (await bus(Fed)).number === nFed, show(r));
+  ws.off('message', onPatchFrame);
   for (const id of [Feeder, Fed, K, Legacy]) await rest(`/api/buses/${id}`, { method: 'DELETE' });
 
   // =========================================================================
@@ -375,6 +458,7 @@ async function waitSilent(m, mixerId, floor = -60, maxMs = 20000) {
     ok('D: ...and out the house', houseD > -30, `${dB(houseD)} dBFS`);
     ok('D: the master bus lists item-y', (await master()).itemUuids.includes('item-y'), JSON.stringify((await master()).itemUuids));
 
+    const numsBeforeD = numbers(await buses());
     r = await patch(Y, { master: true });
     ok('D: PATCH Y {master:true} is accepted', r.status === 200, show(r));
     await sleep(1500);
@@ -382,6 +466,15 @@ async function waitSilent(m, mixerId, floor = -60, maxMs = 20000) {
     const yAfter = all.find(b => b.id === Y), mOld = all.find(b => b.id === M.id);
     ok('D: Y holds the master role; the old holder does not; exactly one master',
        yAfter.master === true && mOld.master === false && all.filter(b => b.master).length === 1, roles(all));
+    // "master" means whichever bus holds the role (OSC D-26): Y now, still
+    // under its own number; the stock master, an ordinary bus now, has one.
+    ok('N: the bus that resolves as "master" is Y, keeping its number',
+       (await master()).id === Y && yAfter.number === numsBeforeD[Y] && Number.isInteger(yAfter.number),
+       `master -> ${(await master()).id} #${yAfter.number} (was #${numsBeforeD[Y]})`);
+    ok('N: the stock master, holding no role now, has a number; no other number moved',
+       Number.isInteger(mOld.number) &&
+       Object.entries(numsBeforeD).every(([id, n]) => n === null || numbers(all)[id] === n),
+       `${JSON.stringify(numsBeforeD)} -> ${JSON.stringify(numbers(all))}`);
     ok('D: [safety] Y is on the house pair 0/1', JSON.stringify(yAfter.masters) === '[0,1]', JSON.stringify(yAfter.masters));
     ok('D: the old master sits on a pool pair',
        Array.isArray(mOld.masters) && mOld.masters[0] >= 2 && mOld.masters[0] < 30, JSON.stringify(mOld.masters));

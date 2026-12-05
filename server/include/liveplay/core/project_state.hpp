@@ -245,6 +245,19 @@ struct BusDef {
     std::string   display_name;
     std::string   color;
     int           order      = 0;
+    // The bus's number (OSC D-26): what an operator, a control surface and an
+    // OSC address call it — /liveplay/bus/3/... Unlike `order`, which moves
+    // whenever a strip is dragged, a number stays put, so a layout built on
+    // it survives the rail being rearranged. 1..kMaxBusNumber, unique within
+    // the show; 0 = none.
+    //
+    // Every bus holding neither role has one. A role holder answers to its
+    // role word (master/preview) and needs none, but keeps one it had before
+    // taking the role, so moving a role never changes a number; a holder that
+    // never had one is given the lowest free number when it hands the role
+    // on. Additive in the document: written only when set, and a show without
+    // numbers is numbered in mixer order when it loads.
+    int           number     = 0;
     int           width      = 2;       // 1 = mono, 2 = stereo. See §2.5.
     float         gain_db    = 0.0f;
     bool          muted      = false;
@@ -325,6 +338,14 @@ inline constexpr const char* kPreviewBusId = "preview";
 // ordered with the rest, and a new bus takes the highest RAIL order plus one.
 inline constexpr int kMasterBusOrder  = 1'000'000;
 inline constexpr int kPreviewBusOrder = 1'000'001;
+// The highest bus number (BusDef::number). Three digits: room to number in
+// blocks (101, 201, ...) and still fit the strip's header.
+inline constexpr int kMaxBusNumber = 999;
+// A bus's number as the API reports it: the number, or null for a role holder
+// that has none.
+inline json bus_number_to_json(const BusDef& b) {
+    return b.number > 0 ? json(b.number) : json(nullptr);
+}
 
 struct RouteSendV2 {
     audio::ChannelIndex source_channel;
@@ -1025,6 +1046,14 @@ public:
         // The send would close a loop, counting BOTH edge kinds — a cycle can
         // run through a send and out of an output.
         SendCycle,
+        // ---- Bus numbers (OSC D-26) ----
+        // `number` was not a whole number from 1 to kMaxBusNumber. A bad
+        // request rather than a refusal, so the REST layer answers 400.
+        NumberInvalid,
+        // Another bus already has that number. Refused, never swapped:
+        // silently renumbering the other bus would move whatever a control
+        // surface had on it.
+        NumberTaken,
     };
     // `why`, when given, receives Ok on success or the refusal that stopped
     // it, so the REST layer can answer 409 rather than "no strip available".
@@ -1062,8 +1091,9 @@ public:
     bool set_bus_dsp_live(const std::string& id, const json& dsp);
 
     // One send's level, live, the same shape again: for the steps of an
-    // event's send fade, which patch_bus settles when it lands. False if the
-    // bus has no such send or its destination has no strip.
+    // event's send fade, which patch_bus settles when it lands, and for
+    // POST /api/buses/<id>/send while a send fader moves (OSC D-23). False if
+    // the bus has no such send or its destination has no strip.
     bool set_bus_send_live(const std::string& id, const std::string& send_id, float level_db);
 
     // Turn a bus's stored tone controls into engine parameters. Public because
@@ -1487,6 +1517,16 @@ private:
     // list is whole — none of its questions can be asked earlier. Caller
     // holds mutex_.
     void sanitise_bus_sends_locked(BusMigrationSummary& summary);
+    // Bus numbers (OSC D-26) on a loaded document: a number out of range, or
+    // one an earlier bus in mixer order already has, is dropped, and every
+    // bus holding neither role that is left without one gets the lowest free
+    // number, in mixer order — so a show written before numbers existed is
+    // numbered 1, 2, 3 ... along the rail. buses_ must already be sorted.
+    // Caller holds mutex_.
+    void number_buses_locked();
+    // The lowest number no bus has. 0 when all kMaxBusNumber are taken.
+    // Caller holds mutex_.
+    int lowest_free_bus_number_locked() const;
     // Does this bus reach hardware (D10/D26)? Output-kind is bound when its
     // target is mapped, is the built-in Main Out, or names a device that is
     // present — the preview bus only when it actually resolved to channels;

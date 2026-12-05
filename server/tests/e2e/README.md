@@ -33,7 +33,7 @@ These take only a port, or start a server of their own: `media-import-e2e.js <po
 | Script | Coverage / special arguments |
 |---|---|
 | `pfl-e2e.js` | Pre-fader/pre-mute listening and program isolation |
-| `roles-e2e.js` | Master/Preview roles, binding and role moves |
+| `roles-e2e.js` | Master/Preview roles, binding and role moves; bus numbers (OSC WP4b): lowest free on creation, unchanged by role moves and reorders, the old holder numbered, renumber refusals (400, 409 naming the bus) |
 | `preview-sends-e2e.js` | Preview promotion with incoming/outgoing sends and atomic refusals; `<port>`, no audio required |
 | `filters-e2e.js` | Filter processing |
 | `eq-analyser-e2e.js` | EQ and analyser delivery |
@@ -42,8 +42,8 @@ These take only a port, or start a server of their own: `media-import-e2e.js <po
 | `width-e2e.js` | Stereo width, balance and mono-check; use wide signal |
 | `reroute-e2e.js` | Cue rerouting |
 | `busbus-e2e.js` | Bus graph; `<port> <wavPath> <widePath>` |
-| `sends-e2e.js` | Auxiliary send taps |
-| `migration-e2e.js` | Supported project compatibility paths |
+| `sends-e2e.js` | Auxiliary send taps; the live send route (OSC WP4b): heard while it moves, not saved or broadcast, refusals |
+| `migration-e2e.js` | Supported project compatibility paths; bus numbers on load (OSC WP4b): a 2.6 show numbered in mixer order, numbers kept through a save and reload, a hand-edited file's duplicates and bad numbers renumbered; saves one show in a temporary folder, removed afterwards |
 | `absent-device-e2e.js` | Missing hardware stays unbound |
 | `ltc-output-e2e.js` | LTC destination binding; saves/restores output map |
 | `project-folder-e2e.js` | Project folder/media resolution; creates and moves temp files |
