@@ -38,25 +38,31 @@
 //     desktop up to 2.6) never sees it. And it applies LIVE: a PATCH reaches
 //     the plugin at once, and GET /api/osc/status (admin) reports it.
 //
-// The OSC half runs against either build. A release build has no OSC plugin,
-// so it checks the setting is stored and reported as not applied. A build
+// The OSC half runs against either build. A release build runs the OSC
+// plugin itself (OSC WP5): it checks the plugin listens, and where, as each
+// change lands, and pings it over UDP to see a new lease in force. A build
 // with -DLIVEPLAY_TEST_SERVICE_PLUGIN=ON runs the test plugin as "osc"
-// (LIVEPLAY_TEST_SERVICE_ID, set below), and checks what the plugin was
-// handed at start and on every change.
+// (LIVEPLAY_TEST_SERVICE_ID, set below; the real one is then left out), and
+// checks what the plugin was handed at start and on every change. Which one
+// answered is read from the shape of its status.
 //
-// Starts its own servers (it is testing boot-time provenance and a lock), and
-// OWNS liveplay.json and users.json beside the binary for the duration — both
-// are moved aside and put back.
+// Starts its own servers (it is testing boot-time provenance and a lock), on
+// 127.0.0.1, so the OSC plugin listens on this computer only. It OWNS
+// liveplay.json and users.json beside the binary for the duration — both are
+// moved aside and put back.
 //
 //   node server/tests/e2e/server-config-e2e.js [path-to-liveplay-server]
 const { spawn } = require('child_process');
+const dgram = require('dgram');
 const path = require('path');
 const fs   = require('fs');
+const osc  = require('./lib/osc');
 
 const EXE = process.argv[2] || path.join('server', 'build', 'Release',
   process.platform === 'win32' ? 'liveplay-server.exe' : 'liveplay-server');
 
 const PORT       = 4575;
+const OSC_PORT   = 4590;   // what section 4b turns OSC on at
 const EXE_DIR    = path.dirname(path.resolve(EXE));
 const CONFIG     = path.join(EXE_DIR, 'liveplay.json');
 const USERS_JSON = path.join(EXE_DIR, 'users.json');
@@ -126,6 +132,22 @@ const droppedHas = (body, prefix, part = '') =>
   Array.isArray(body && body.dropped) &&
   body.dropped.some(d => d.startsWith(prefix + ' (') && d.includes(part));
 
+// One /liveplay/ping over UDP to the OSC plugin; true once the pong is back.
+const udpPing = () => new Promise((resolve) => {
+  const sock = dgram.createSocket('udp4');
+  const done = (v) => { clearTimeout(timer); try { sock.close(); } catch { /* closed */ } resolve(v); };
+  const timer = setTimeout(() => done(false), 2000);
+  sock.on('message', (buf) => {
+    try { done(osc.decode(buf).address === '/liveplay/pong'); } catch { done(false); }
+  });
+  sock.on('error', () => done(false));
+  sock.send(osc.message('/liveplay/ping', [{ type: 'i', value: 1 }]), OSC_PORT, '127.0.0.1');
+});
+// The real plugin's status: is it listening, over both transports, there?
+const listensAt = (status, address) =>
+  !!status && status.udp?.listening === true && status.tcp?.listening === true &&
+  status.udp?.address === address && status.tcp?.address === address;
+
 (async () => {
   let proc = null;
   // The test plugin, in a build that has it, plays the OSC plugin; a release
@@ -135,7 +157,7 @@ const droppedHas = (body, prefix, part = '') =>
   let consoleText = '';
   const startServer = (extraArgs = [], env = {}) => {
     consoleText = '';
-    proc = spawn(EXE, ['--port', String(PORT), ...extraArgs], {
+    proc = spawn(EXE, ['--port', String(PORT), '--bind', '127.0.0.1', ...extraArgs], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, LIVEPLAY_TEST_SERVICE: '', LIVEPLAY_TEST_SERVICE_DIR: '',
              LIVEPLAY_TEST_SERVICE_ID: 'osc', ...env },
@@ -146,7 +168,10 @@ const droppedHas = (body, prefix, part = '') =>
     return proc;
   };
   const oscStatus = async (token) => (await req('/api/osc/status', { token })).body || {};
-  let hasPlugin = false;   // decided in section 1
+  // Decided in section 1 from the status's shape: the test plugin reports the
+  // config it was handed (`config`, `applied`), the real one its sockets.
+  let hasPlugin = false;   // the test plugin stands in for OSC
+  let realOsc = false;     // the OSC plugin itself
   const stopServer = async () => {
     if (!proc) return;
     try { proc.kill(); } catch { /* already gone */ }
@@ -235,18 +260,21 @@ const droppedHas = (body, prefix, part = '') =>
 
     let st = await req('/api/osc/status');
     ok('GET /api/osc/status answers', st.status === 200, `${st.status} ${JSON.stringify(st.body)}`);
-    hasPlugin = st.body && st.body.state === 'running';
-    ok(`...naming the plugin's state (${hasPlugin ? 'the test plugin plays osc' : 'no OSC plugin in this build'})`,
-       st.body && (st.body.state === 'running' || st.body.state === 'absent') &&
-       st.body.enabled === false, JSON.stringify(st.body));
+    hasPlugin = !!st.body?.status && 'applied' in st.body.status;
+    realOsc   = !!st.body?.status && 'udp' in st.body.status;
+    ok(`...naming the plugin's state (${hasPlugin ? 'the test plugin plays osc' : realOsc ? 'the OSC plugin' : 'neither?'})`,
+       st.body && st.body.state === 'running' && st.body.enabled === false && (hasPlugin || realOsc),
+       JSON.stringify(st.body));
     if (hasPlugin) {
       const c = st.body.status && st.body.status.config;
       ok('the plugin started with the defaults, its bind made the server\'s own address',
-         c && c.enabled === false && c.port === 4482 && c.bind === '0.0.0.0' &&
+         c && c.enabled === false && c.port === 4482 && c.bind === '127.0.0.1' &&
          st.body.status?.applied === 0, JSON.stringify(st.body.status));
-    } else {
-      ok('...and no plugin status to report', st.body && st.body.status === null && st.body.error === null,
-         JSON.stringify(st.body));
+    } else if (realOsc) {
+      const s = st.body.status;
+      ok('the OSC plugin is off: it listens on nothing and has no clients',
+         s.udp?.listening === false && s.tcp?.listening === false && s.udp?.address === null &&
+         s.tcp?.address === null && Array.isArray(s.clients) && s.clients.length === 0, JSON.stringify(s));
     }
 
     // =====================================================================
@@ -351,23 +379,26 @@ const droppedHas = (body, prefix, part = '') =>
        !(r.body.restartRequired || []).includes('osc') && !(r.body.overriddenAtLaunch || []).includes('osc'),
        `restart=${JSON.stringify(r.body.restartRequired)} overridden=${JSON.stringify(r.body.overriddenAtLaunch)}`);
     st = await oscStatus();
-    if (hasPlugin) {
+    if (hasPlugin || realOsc) {
       ok('it was applied live: the response says so', same(r.body.appliedLive, ['osc']) &&
          same(r.body.notAppliedLive, {}), `${JSON.stringify(r.body.appliedLive)} ${JSON.stringify(r.body.notAppliedLive)}`);
+    }
+    if (hasPlugin) {
       const c = st.status && st.status.config;
       ok('...and the plugin has it, without a restart',
          st.status && st.status?.applied === 1 && c && c.enabled === true && c.port === 4590,
          JSON.stringify(st.status));
       ok('...over the defaults, its bind the server\'s own, its destination filled in',
-         c && c.bind === '0.0.0.0' && c.udp === true && c.leaseSeconds === 30 &&
+         c && c.bind === '127.0.0.1' && c.udp === true && c.leaseSeconds === 30 &&
          same(c.allow, [{ cidr: '127.0.0.1/32', role: 'control' }]) &&
          same(c.destinations, [{ name: 'FOH iPad', host: '127.0.0.1', port: 9000, enabled: true,
                                  patterns: ['//'], timeHz: 4, meterHz: 10, booleans: 'int', bundles: false }]),
          JSON.stringify(c));
-    } else {
-      ok('with no OSC plugin it is stored and reported as not applied, saying why',
-         same(r.body.appliedLive, []) && /no service plugin 'osc'/.test((r.body.notAppliedLive || {}).osc || ''),
-         `${JSON.stringify(r.body.appliedLive)} ${JSON.stringify(r.body.notAppliedLive)}`);
+    } else if (realOsc) {
+      ok('...and the OSC plugin listens on it, without a restart, at the server\'s own address',
+         listensAt(st.status, `127.0.0.1:${OSC_PORT}`), JSON.stringify(st.status));
+      ok('...and answers a ping from an address the allow-list admits', await udpPing(),
+         `udp 127.0.0.1:${OSC_PORT}`);
     }
     ok('the status reports the setting in force', st.enabled === true, JSON.stringify(st));
     r = await req('/api/server/config');
@@ -389,6 +420,14 @@ const droppedHas = (body, prefix, part = '') =>
       st = await oscStatus();
       ok('...and the plugin was handed the result', st.status?.applied === 2 &&
          st.status?.config?.port === 4590 && st.status?.config?.leaseSeconds === 10, JSON.stringify(st.status));
+    } else if (realOsc) {
+      // The lease is the one change a client can see: a fresh ping starts one.
+      const pinged = await udpPing();
+      st = await oscStatus();
+      const left = (st.status?.clients || []).map(c => c.leaseLeftMs);
+      ok('...and the plugin has it: a client\'s lease is now 10 s, not 30',
+         pinged && left.length > 0 && left.every(ms => ms > 0 && ms <= 10000) &&
+         listensAt(st.status, `127.0.0.1:${OSC_PORT}`), `pong=${pinged} leaseLeftMs=${JSON.stringify(left)}`);
     }
 
     // A list is replaced whole, so it is refused whole, naming the entry.
@@ -429,6 +468,13 @@ const droppedHas = (body, prefix, part = '') =>
       st = await oscStatus();
       ok('...and the plugin is handed the default', st.status?.config?.leaseSeconds === 30,
          JSON.stringify(st.status?.config ?? null));
+    } else if (realOsc) {
+      const pinged = await udpPing();
+      st = await oscStatus();
+      const left = (st.status?.clients || []).map(c => c.leaseLeftMs);
+      ok('...and the plugin is handed the default: a fresh lease is 30 s again',
+         pinged && left.length > 0 && left.every(ms => ms > 10000 && ms <= 30000),
+         `pong=${pinged} leaseLeftMs=${JSON.stringify(left)}`);
     }
 
     // =====================================================================
@@ -463,6 +509,11 @@ const droppedHas = (body, prefix, part = '') =>
          st.state === 'running' && st.status?.applied === 0 && st.status?.config?.port === 4590 &&
          st.status?.config?.enabled === true && st.status?.config?.maxClients === 32,
          JSON.stringify(st.status));
+    } else if (realOsc) {
+      st = await oscStatus();
+      ok('the OSC plugin started with what was stored: on, listening where it was',
+         st.state === 'running' && listensAt(st.status, `127.0.0.1:${OSC_PORT}`) && await udpPing(),
+         JSON.stringify(st.status));
     }
 
     r = await req('/api/server/config');
@@ -495,6 +546,12 @@ const droppedHas = (body, prefix, part = '') =>
          `${JSON.stringify(r.body.appliedLive)} ${JSON.stringify(r.body.notAppliedLive)}`);
       ok('...while the plugin keeps running on what it had',
          st.state === 'running' && st.status?.config?.maxClients === 32, JSON.stringify(st));
+    } else if (realOsc) {
+      // The OSC plugin refuses nothing valid: the stand-in's failure is not its to play.
+      st = await oscStatus();
+      ok('...and the OSC plugin takes it live, still listening',
+         same(r.body.appliedLive, ['osc']) && listensAt(st.status, `127.0.0.1:${OSC_PORT}`),
+         `${JSON.stringify(r.body.appliedLive)} ${JSON.stringify(st.status)}`);
     }
     r = await req('/api/server/config');
     ok('an environment variable beats the file, and says so',
@@ -541,6 +598,10 @@ const droppedHas = (body, prefix, part = '') =>
       st = await oscStatus();
       ok('...and the plugin was handed nothing', st.status?.applied === 0 &&
          st.status?.config?.enabled === true, JSON.stringify(st.status));
+    } else if (realOsc) {
+      st = await oscStatus();
+      ok('...and the OSC plugin was not turned off', listensAt(st.status, `127.0.0.1:${OSC_PORT}`),
+         JSON.stringify(st.status));
     }
     r = await req('/api/server/config');
     ok('the OSC settings still read while locked, so the pane can show them read-only',

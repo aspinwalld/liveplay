@@ -587,6 +587,10 @@ int main() {
         const auto& list = builtin_service_plugins();
         check("the test plugin is not in a build without LIVEPLAY_TEST_SERVICE_PLUGIN",
               std::find(list.begin(), list.end(), &make_test_service_plugin) == list.end());
+        check("...and the OSC plugin is, alone (OSC WP5)",
+              list.size() == 1 && list[0] == &make_osc_service_plugin);
+        const auto osc = make_osc_service_plugin();
+        check("...with the id its settings and status route are under", osc && osc->id() == "osc");
     }
 
     std::printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "OK", failures);

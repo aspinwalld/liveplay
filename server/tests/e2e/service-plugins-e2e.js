@@ -5,7 +5,9 @@
 //
 // It needs a server built with the test plugin:
 //   cmake -S server -B server/build-svc -DLIVEPLAY_TEST_SERVICE_PLUGIN=ON ...
-// and, optionally, an ordinary build to check that one starts no plugin.
+// and, optionally, an ordinary build to check that one starts only the OSC
+// plugin (OSC WP5), off. In the test build the OSC plugin comes first and the
+// test plugin second.
 //
 // usage: node service-plugins-e2e.js <port> <testPluginServerExe> [plainServerExe]
 //        (never 4480: that may be the live app)
@@ -140,30 +142,45 @@ async function run(label, exe, env, during, after) {
     ok(`${label}: it serves the API`, (await status('/api/state/summary')) === 200);
 
   if (PLAIN_EXE) {
-    await run('no plugins', PLAIN_EXE, {},
-      async () => serves('no plugins'),
-      async (log) => ok('no plugins: none is started or stopped', !log.includes('Service plugin'),
-                        lineWith(log, 'Service plugin')));
+    await run('plain build', PLAIN_EXE, {},
+      async (log) => {
+        ok('plain build: the OSC plugin is started, and is off',
+           inOrder(log, ['Control server listening on', 'OSC: off. Settings > OSC turns it on.',
+                         "Service plugin 'osc' started."]),
+           lineWith(log, "Service plugin 'osc'"));
+        await serves('plain build');
+      },
+      async (log) => {
+        // Off, it has nothing of its own to stop, so only the registry says so.
+        ok('plain build: it is stopped before the control server stops',
+           inOrder(log, ["Service plugin 'osc' stopped.", 'Control server stopped.', 'Bye.']),
+           JSON.stringify(positions(log, ["'osc' stopped.", 'Control server stopped.', 'Bye.'])));
+        const others = log.split(/\r?\n/).filter(l => /Service plugin /.test(l) && !l.includes("'osc'"));
+        ok('plain build: no other plugin is started or stopped', others.length === 0, others.join(' | '));
+      });
   } else {
-    console.log('SKIP  no plugins: no plain server given');
+    console.log('SKIP  plain build: no plain server given');
   }
 
-  await run('one plugin', TEST_EXE, { LIVEPLAY_TEST_SERVICE: '' },
+  await run('test plugin', TEST_EXE, { LIVEPLAY_TEST_SERVICE: '' },
     async (log) => {
-      ok('one plugin: started once the control server is listening',
-         inOrder(log, ['Control server listening on', 'Test service: worker thread running.',
-                       "Service plugin 'test' started."]),
+      ok('test plugin: started once the control server is listening, after the OSC plugin',
+         inOrder(log, ['Control server listening on', "Service plugin 'osc' started.",
+                       'Test service: worker thread running.', "Service plugin 'test' started."]),
          lineWith(log, "Service plugin 'test'"));
-      await serves('one plugin');
+      await serves('test plugin');
     },
     async (log) => {
-      ok('one plugin: its thread is joined, then it is stopped, before the control server stops',
+      ok('test plugin: its thread is joined, then it is stopped, before the control server stops',
          inOrder(log, ['Test service: worker thread finished.', 'Test service: worker thread joined after',
                        "Service plugin 'test' stopped.", 'Control server stopped.', 'Bye.']),
          JSON.stringify(positions(log, ['worker thread finished', 'worker thread joined', "'test' stopped.",
                                         'Control server stopped.', 'Bye.'])));
+      ok('test plugin: the plugins stop in the reverse of their start order',
+         inOrder(log, ["Service plugin 'test' stopped.", "Service plugin 'osc' stopped.", 'Control server stopped.']),
+         JSON.stringify(positions(log, ["'test' stopped.", "'osc' stopped.", 'Control server stopped.'])));
       const ticks = /worker thread joined after (\d+) tick/.exec(log);
-      ok('one plugin: its worker ran while the server did', ticks && Number(ticks[1]) >= 2, ticks ? ticks[0] : '');
+      ok('test plugin: its worker ran while the server did', ticks && Number(ticks[1]) >= 2, ticks ? ticks[0] : '');
     });
 
   await run('start throws', TEST_EXE, { LIVEPLAY_TEST_SERVICE: 'throw-start' },
@@ -187,8 +204,10 @@ async function run(label, exe, env, during, after) {
 
   await run('create throws', TEST_EXE, { LIVEPLAY_TEST_SERVICE: 'throw-create' },
     async (log) => {
-      const text = 'Service plugin #1 is disabled: the test service could not be created on purpose';
+      const text = 'Service plugin #2 is disabled: the test service could not be created on purpose';
       ok('create throws: logged as an error', /\[ERROR\]/.test(lineWith(log, text)), lineWith(log, text));
+      ok('create throws: the plugin before it still started', log.includes("Service plugin 'osc' started."),
+         lineWith(log, "Service plugin 'osc'"));
       await serves('create throws');
     },
     async () => {});

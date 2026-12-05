@@ -15,18 +15,28 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <format>
+#include <string_view>
 #include <utility>
 
 namespace liveplay::plugins {
 
 const std::vector<ServicePluginFactory>& builtin_service_plugins() {
-    static const std::vector<ServicePluginFactory> list{
+    static const std::vector<ServicePluginFactory> list = [] {
+        std::vector<ServicePluginFactory> l;
 #if defined(LIVEPLAY_TEST_SERVICE_PLUGIN)
-        make_test_service_plugin,
+        // The test plugin standing in for the OSC plugin takes its id, so the
+        // real one stays out of that run (server-config-e2e.js).
+        const char* as = std::getenv("LIVEPLAY_TEST_SERVICE_ID");
+        if (!as || std::string_view{as} != "osc") l.push_back(make_osc_service_plugin);
+        l.push_back(make_test_service_plugin);
+#else
+        l.push_back(make_osc_service_plugin);
 #endif
-    };
+        return l;
+    }();
     return list;
 }
 

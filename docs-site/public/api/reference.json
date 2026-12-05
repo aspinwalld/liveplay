@@ -1165,12 +1165,60 @@
         "state": "running",
         "error": null,
         "enabled": true,
-        "status": {}
+        "status": {
+          "udp": {
+            "listening": true,
+            "address": "0.0.0.0:4482",
+            "error": null
+          },
+          "tcp": {
+            "listening": true,
+            "address": "0.0.0.0:4482",
+            "error": null
+          },
+          "clients": [
+            {
+              "id": 3,
+              "transport": "udp",
+              "address": "10.0.0.20:53001",
+              "replyTo": "10.0.0.20:9000",
+              "role": "control",
+              "connected": true,
+              "framing": null,
+              "ageMs": 81234,
+              "idleMs": 412,
+              "leaseLeftMs": 29588,
+              "packetsIn": 212,
+              "packetsOut": 208,
+              "errorsSuppressed": 0
+            }
+          ],
+          "counters": {
+            "packetsIn": 230,
+            "messagesIn": 231,
+            "packetsOut": 214,
+            "bytesOut": 19876,
+            "malformed": 0,
+            "refused": 2,
+            "overCapacity": 0,
+            "sendFailures": 0,
+            "errorsSuppressed": 0,
+            "queueDrops": 0,
+            "admitted": 4,
+            "expired": 1,
+            "closed": 0
+          }
+        }
       },
-      "notes": "state is the OSC service plugin's, from the registry; status is what the running plugin reports, documented with the plugin. The settings are read and written through /api/server/config (objects[], key osc). Never reachable through the OSC tunnel.",
+      "notes": "state is the OSC service plugin's, from the registry; status is what the running plugin reports (OscPluginStatus). The settings are read and written through /api/server/config (objects[], key osc). Never reachable through the OSC tunnel.",
       "errors": [],
       "sourceLine": 3098,
-      "responseSchema": "OscStatus"
+      "responseSchema": "OscStatus",
+      "relatedSchemas": [
+        "OscPluginStatus",
+        "OscClient",
+        "OscCounters"
+      ]
     },
     {
       "methods": [
@@ -7772,7 +7820,7 @@
           "string",
           "Yes",
           "-",
-          "running, starting, failed, stopped, or absent (this build has no OSC plugin)."
+          "running, starting, failed, stopped, or absent (no OSC plugin in this build; every build since 2.7.0 has one)."
         ],
         [
           "error",
@@ -7790,10 +7838,189 @@
         ],
         [
           "status",
-          "object or null",
+          "OscPluginStatus or null",
           "Yes",
           "null",
-          "The running plugin's own report (clients, subscriptions, counters); null otherwise."
+          "The running plugin's own report; null when it isn't running."
+        ]
+      ]
+    },
+    {
+      "name": "OscPluginStatus",
+      "description": "What the OSC plugin reports while it runs, on or off. Off, or with a transport turned off, that transport is {listening: false, address: null, error: null}.",
+      "fields": [
+        [
+          "udp, tcp",
+          "object",
+          "Yes",
+          "-",
+          "listening boolean; address string or null (\"0.0.0.0:4482\", \"[::1]:4482\"), set while listening; error string or null, why it could not listen (\"UDP could not listen on 0.0.0.0:4482: ...\"). A transport that can't listen tries again every 5 s; saving the settings, changed or not, tries at once."
+        ],
+        [
+          "clients",
+          "OscClient[]",
+          "Yes",
+          "[]",
+          "The clients admitted now, oldest first."
+        ],
+        [
+          "counters",
+          "OscCounters",
+          "Yes",
+          "-",
+          "Totals since the server started; turning OSC off and on keeps them."
+        ]
+      ]
+    },
+    {
+      "name": "OscClient",
+      "description": "One admitted OSC client. A UDP client is one source address and port, admitted by its first valid packet and forgotten osc.leaseSeconds after its last; a TCP client is one connection, for as long as it is open.",
+      "fields": [
+        [
+          "id",
+          "integer",
+          "Yes",
+          "-",
+          "Unique for the life of the server; never reused."
+        ],
+        [
+          "transport",
+          "string",
+          "Yes",
+          "-",
+          "udp or tcp."
+        ],
+        [
+          "address",
+          "string",
+          "Yes",
+          "-",
+          "Where it sends from: \"10.0.0.20:53001\", \"[fe80::1]:53001\"."
+        ],
+        [
+          "replyTo",
+          "string",
+          "Yes",
+          "-",
+          "Where answers go: address, or for UDP the port set with /liveplay/replyPort on the same host."
+        ],
+        [
+          "role",
+          "string",
+          "Yes",
+          "-",
+          "control or read: the role of the most specific osc.allow entry holding its address (this computer, as control, while the list is empty)."
+        ],
+        [
+          "connected",
+          "boolean",
+          "Yes",
+          "false",
+          "It sent /liveplay/connect with an API token that is still valid."
+        ],
+        [
+          "framing",
+          "string or null",
+          "Yes",
+          "null",
+          "TCP: slip or lengthPrefix, once the first packet has shown which; null for UDP."
+        ],
+        [
+          "ageMs, idleMs",
+          "integer",
+          "Yes",
+          "-",
+          "Since it was admitted; since its last packet."
+        ],
+        [
+          "leaseLeftMs",
+          "integer or null",
+          "Yes",
+          "-",
+          "UDP: until it is forgotten unless it sends again. null for TCP."
+        ],
+        [
+          "packetsIn, packetsOut",
+          "integer",
+          "Yes",
+          "0",
+          "Packets from it and to it."
+        ],
+        [
+          "errorsSuppressed",
+          "integer",
+          "Yes",
+          "0",
+          "Error replies not sent to it because it was refused more than 20 times a second."
+        ]
+      ]
+    },
+    {
+      "name": "OscCounters",
+      "description": "The OSC plugin's totals, all clients together.",
+      "fields": [
+        [
+          "packetsIn, messagesIn",
+          "integer",
+          "Yes",
+          "0",
+          "Packets from sources osc.allow admits, and the messages in them (a bundle holds several)."
+        ],
+        [
+          "packetsOut, bytesOut",
+          "integer",
+          "Yes",
+          "0",
+          "Packets sent, and their size."
+        ],
+        [
+          "malformed",
+          "integer",
+          "Yes",
+          "0",
+          "Packets or TCP streams that were not OSC."
+        ],
+        [
+          "refused",
+          "integer",
+          "Yes",
+          "0",
+          "Packets and connections from sources osc.allow does not admit; never answered."
+        ],
+        [
+          "overCapacity",
+          "integer",
+          "Yes",
+          "0",
+          "New clients turned away at osc.maxClients."
+        ],
+        [
+          "sendFailures",
+          "integer",
+          "Yes",
+          "0",
+          "UDP sends that failed. A TCP connection whose send fails is closed instead (closed)."
+        ],
+        [
+          "errorsSuppressed",
+          "integer",
+          "Yes",
+          "0",
+          "Error replies not sent, all clients together (see OscClient)."
+        ],
+        [
+          "queueDrops",
+          "integer",
+          "Yes",
+          "0",
+          "Messages dropped because a client had more than 1024 waiting to be handled."
+        ],
+        [
+          "admitted, expired, closed",
+          "integer",
+          "Yes",
+          "0",
+          "Clients admitted; UDP clients forgotten when their lease ran out; TCP connections closed by LivePlay or the client."
         ]
       ]
     },

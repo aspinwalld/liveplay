@@ -143,6 +143,33 @@ add_library(liveplay-osc-core STATIC
 target_include_directories(liveplay-osc-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 # ---------------------------------------------------------------------------
+# The OSC control interface, a service plugin (docs/osc/, OSC WP5 onward).
+# It reaches LivePlay only through the ApiClient interface: it links the OSC
+# core, nlohmann/json and asio, and includes nothing from liveplay/core,
+# liveplay/audio, liveplay/net or Crow (check-osc-map.mjs checks). Logger
+# comes from the executable it is linked into.
+# ---------------------------------------------------------------------------
+add_library(liveplay-osc-plugin STATIC
+    src/plugins/osc/clients.cpp
+    src/plugins/osc/dispatch.cpp
+    src/plugins/osc/lanes.cpp
+    src/plugins/osc/net.cpp
+    src/plugins/osc/plugin.cpp
+    src/plugins/osc/replies.cpp
+    src/plugins/osc/settings.cpp
+    src/plugins/osc/shared.cpp
+)
+target_include_directories(liveplay-osc-plugin PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(liveplay-osc-plugin
+    PUBLIC liveplay-osc-core nlohmann_json::nlohmann_json asio::asio Threads::Threads
+)
+# As Crow builds asio for the rest of the server, so both agree on it.
+target_compile_definitions(liveplay-osc-plugin PUBLIC ASIO_NO_DEPRECATED)
+if(WIN32)
+    target_link_libraries(liveplay-osc-plugin PUBLIC ws2_32 mswsock)
+endif()
+
+# ---------------------------------------------------------------------------
 # Server executable
 # ---------------------------------------------------------------------------
 if(WIN32)
@@ -246,6 +273,7 @@ target_link_libraries(liveplay-server
         Crow::Crow
         liveplay_miniaudio
         liveplay-osc-core
+        liveplay-osc-plugin
         miniz::miniz
         RtMidi::rtmidi
         httplib::httplib
@@ -474,9 +502,22 @@ if(LIVEPLAY_BUILD_TESTS)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
     target_link_libraries(liveplay-service-registry-tests
-        PRIVATE nlohmann_json::nlohmann_json Threads::Threads
+        PRIVATE liveplay-osc-plugin nlohmann_json::nlohmann_json Threads::Threads
     )
     add_test(NAME service_registry COMMAND liveplay-service-registry-tests)
+
+    # The OSC plugin's network layer (OSC WP5), without sockets: who the
+    # allow-list admits and with which role, the client cap, the lease run on
+    # a clock the test drives, the error budget; and the lanes that run each
+    # client's messages in order while different clients run in parallel.
+    foreach(_osc_test clients lanes)
+        add_executable(liveplay-osc-${_osc_test}-tests tests/osc_${_osc_test}_test.cpp src/logger.cpp)
+        target_include_directories(liveplay-osc-${_osc_test}-tests
+            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins/osc
+        )
+        target_link_libraries(liveplay-osc-${_osc_test}-tests PRIVATE liveplay-osc-plugin)
+        add_test(NAME osc_${_osc_test} COMMAND liveplay-osc-${_osc_test}-tests)
+    endforeach()
 
     # The service principal (OSC WP3): an API token that answers like any
     # other and exists only in memory: never in users.json, an export or the

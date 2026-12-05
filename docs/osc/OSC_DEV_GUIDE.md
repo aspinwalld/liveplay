@@ -56,8 +56,13 @@ server/src/plugins/
   registry.cpp     builtin service plugins list (like events/builtin_plugins.cpp) and the registry
   test_service.cpp a plugin with a worker thread only, built with -DLIVEPLAY_TEST_SERVICE_PLUGIN=ON
   osc/             the OSC service plugin (library target liveplay-osc-plugin)
-    plugin.cpp       lifecycle, config apply
-    net.cpp          UDP socket, TCP acceptor and sessions, client table, allow-list, leases
+    plugin.cpp       lifecycle, config apply, status
+    settings.cpp     the osc settings as the plugin reads them; allow-list networks and admission
+    clients.cpp      client table: admission, cap, leases, roles, error budget (no sockets; unit-tested)
+    shared.cpp       what the network and dispatch threads share: settings, clients, counters
+    net.cpp          UDP socket, TCP acceptor and sessions, framing, rebind and retry, the lease sweep
+    lanes.cpp        each client's messages in order, several clients in parallel
+    replies.cpp      /liveplay/reply/... messages
     dispatch.cpp     address resolution, patterns, trigger rule, coercion, replies, tunnel
     address_map.cpp  loads the embedded osc.json; handler registry
     handlers_*.cpp   one file per area: transport, cue, cart, bus, dsp, master, project, system
@@ -67,7 +72,7 @@ server/src/plugins/
 server/include/liveplay/net/api_client_local.hpp
 server/src/net/api_client_local.cpp     in-process ApiClient: loopback REST + virtual session
 
-server/tests/osc_*_test.cpp             CTest unit suites (codec, framing, pattern, address, coerce, subs)
+server/tests/osc_*_test.cpp             CTest unit suites (codec, framing, pattern, clients, lanes, address, coerce, subs)
 server/tests/service_registry_test.cpp  CTest unit suite for the service-plugin registry
 server/tests/service_principal_test.cpp CTest unit suite for the in-memory service principal
 server/tests/server_config_test.cpp     CTest unit suite for liveplay.json's `osc` object
@@ -93,7 +98,8 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 | `server/include/liveplay/core/server_config.hpp`, `server/src/core/server_config.cpp` | 4 | Structured `osc` object; live apply |
 | `server/include/liveplay/core/project_state.hpp`, `server/src/core/project_state.cpp` | 4b | Bus `number` only (see "must not be touched") |
 | `client/app/components/MixerStrip.vue`, `BusMenu.vue`, `client/app/types/project.ts`, `client/locales/*.json`, `client/tests/mixer-regression-tests.js` | 4b | The number on the strip; Renumber in the strip menu |
-| `docs-site/public/api/reference.json` | 4, 4b | Catalog the new routes (`check-api-reference.mjs` requires it) |
+| `docs-site/public/api/reference.json` | 4, 4b, 5 | Catalog the new routes (`check-api-reference.mjs` requires it); the OSC plugin's `status` (5) |
+| `server/tests/e2e/server-config-e2e.js`, `server/tests/e2e/README.md` | 4, 5 | The `osc` object (4); the real plugin in a release build (5) |
 | `client/app/components/SettingsPane*.vue`, `client/locales/*.json`, `client/tests/settings-form-placement-tests.js` | 11 | Settings > OSC |
 | `.github/workflows/*.yml` | 12 | One job running the Node checks, added at the end of the OSC work (D-32); **ask the user first** |
 | `docs/README.md`, `docs-site/app/data/releases.ts` | 12 | Index entry, 2.7 notes |
@@ -164,7 +170,8 @@ clamped by the API exactly as REST clamps them; the pushed value is the effectiv
 ### 3.4 Replies
 
 - Leaf reads and writes: the value on the same address, to the requester (and pushed to subscribers).
-- Errors: `/liveplay/reply/<original address pattern> ,s <json>` with
+- Errors: `/liveplay/reply/<the address after /liveplay/> ,s <json>` (`/liveplay/cue/*/play` →
+  `/liveplay/reply/cue/*/play`; an address outside `/liveplay/` is appended whole) with
   `{"address": "<as sent>", "status": "error", "data": {"message": "...", "http": 409}}` (`http` only when the
   API answered). Always sent to allowed clients; rate-limited to 20/s per client, excess counted and logged once.
 - Structured reads (`/liveplay/state`, `/cuelist`, `/buses`, `/cart/pages`, `/tabs`, `/engine/stats`,
@@ -980,6 +987,87 @@ its own commit/PR).
 - **Accept:** disabled = no socket bound (verify with a bind attempt); non-allowed source gets no reply; lease
   expiry after `leaseSeconds`; TCP SLIP and length-prefix both work on the same port.
 - **Tests:** `osc-net-e2e.js`; unit test of the lease clock with an injected clock.
+- **Status:** done 2026-12-05. What was built (choices for review: D-36):
+  - The OSC service plugin, `make_osc_service_plugin()`, id `osc`, in every build's builtin list, off until turned
+    on. In a `-DLIVEPLAY_TEST_SERVICE_PLUGIN=ON` build the test plugin comes second, and when it plays `osc`
+    (`LIVEPLAY_TEST_SERVICE_ID=osc`) the real one is left out, since two plugins can't share an id.
+  - `src/plugins/osc/` (target `liveplay-osc-plugin`):
+    - `settings`: the settings as handed over, parsed again with every member named on a refusal; allow-list
+      networks and admission (the most specific entry decides; an empty list is this computer, with control).
+    - `clients`: the client table, without sockets: UDP clients by source `ip:port`, TCP by connection; the
+      cap; leases on a clock the caller passes; roles; the error budget (20 at once, 20 a second).
+    - `net`: one I/O thread (asio). The UDP socket and the TCP acceptor on `bind:port`; TCP framing detected
+      per connection, replies in it; rebind on a change; a port that can't be bound reported in `status` and
+      tried every 5 s (and on any save); the lease sweep every 500 ms.
+    - `lanes`: each client's messages in order, four clients at a time, 1024 waiting at most per client.
+    - `dispatch`: `/liveplay/ping`, `/version`, `/connect`, `/disconnect`, `/replyPort`; every other address is
+      an error until WP6. Replies and errors on `/liveplay/reply/…` (§3.4), a UDP answer over 8 KiB refused.
+    - `plugin`: start, live apply (reopening only the transport whose address changed), `status`.
+  - `status` is `{udp, tcp, clients, counters}`, documented in `reference.json` (`OscPluginStatus`,
+    `OscClient`, `OscCounters`) with a real example.
+  - Nothing is logged of a token or of `/liveplay/connect`'s argument; refusals are logged once a minute per
+    source.
+  - WP4's open items: the test plugin standing in as `osc` now leaves the real one out, and
+    `server-config-e2e.js` drives the real plugin in a release build. A bind failure is in `status`; `osc.port`
+    is still not refused on save (D-36). LivePlay's HTTP port fails for TCP and works for UDP (tested). The
+    discovery port, 4481, was not tried, to leave the installed LivePlay's discovery alone.
+
+  Test results:
+  - `osc_clients_test` (54 checks: networks, admission, the cap, the lease on an injected clock, allow-list
+    changes, the error budget, settings) and `osc_lanes_test` (13) pass under MSVC `/W4`, and under GCC 15.2 in
+    WSL with ASan+UBSan and with TSan. CTest: 23 suites.
+  - `osc-net-e2e.js` (103 checks, new) passes against a release build: every accept criterion, plus TCP split
+    packets, bundles, IPv6 on `::1`, the HTTP port, the login and a revoked token. It runs the server with
+    `--verbose`, so the token check reads the per-message debug line too.
+  - `lib/osc.js`'s command line, tried against a scratch server: a pong for each type sent, the version, an
+    error reply.
+  - On Linux (GCC 15.2, WSL), a scratch harness (not in the repo: the full server needs libraries this WSL
+    lacks) drives the real plugin over loopback sockets with a stub `ApiClient`. 34 checks pass under ASan+UBSan
+    and under TSan: off binds nothing; UDP and TCP (SLIP and length prefix) on one port; replyPort; the lease;
+    a move to another port and back, the old port's 3 `TIME_WAIT`s in the way (`SO_REUSEADDR`); a taken port
+    and its retry; `::1`; the allow-list and roles; the login; off and on; stop with clients on both transports.
+    `osc_lanes_test` ran 20 times clean under each sanitizer.
+  - 24 of 24 planted bugs caught, each by the check written for it: 14 by `osc-net-e2e.js` alone, 6 by it and
+    `osc_clients_test`, 1 by `osc_clients_test` alone, 3 by `osc_lanes_test`. A runner put each in, rebuilt,
+    ran the suites, required the named checks to fail, and restored by writing (sources byte-identical after).
+  - `server-config-e2e.js` now drives the real plugin in a release build (85 checks: it listens where each change
+    says, and a new lease reaches a client it pings) and the test plugin in the other (86).
+    `service-plugins-e2e.js` (38) checks the release build starts the OSC plugin alone, off.
+  - Unchanged and passing: `osc-apiclient-e2e.js` (53), `stability-e2e.js` (19, both builds), `events-e2e.js`
+    (24), `auth-e2e.js` (111), `credentials-e2e.js` (50), `settings-registry-e2e.js` (39), the three Node checks
+    (the isolation scan now covers the plugin's 15 files).
+  - Every new plugin file compiles under GCC 15.2 with the server's warning flags and no warning;
+    `registry.cpp` has none HEAD doesn't.
+
+  Found on the way:
+  - §3.4 and the overview said replies go to `/liveplay/reply/<original address>`, and the overview's example
+    showed `/liveplay/reply/liveplay/cue/*/play`, while every entry in the map answers `/liveplay/x` on
+    `/liveplay/reply/x`. The code follows the map; both texts and the example now say so.
+  - A release build now always builds the `LocalApiClient` and issues the in-memory service token at start,
+    OSC on or off (WP3's behaviour once a plugin exists).
+  - TSan (GCC, WSL) found a race in `osc_lanes_test` itself: a `Gate` on the stack was destroyed while a lane
+    thread was still inside its `release()`. Each pool is now declared after what its jobs use, so it is joined
+    first. MSVC has no TSan; the lanes themselves were clean.
+  - The Linux harness showed a TCP client that the allow-list removed, closing at the same moment, logged as
+    "a TCP client" without its address. Each session now keeps its label.
+  - A planted bug (replies always in SLIP) showed the e2e's own length-prefix reader looping on a SLIP stream
+    (an END read as a negative length) until Node ran out of memory, leaving its server running. It now stops
+    at an impossible length and says so, and the check fails as it should.
+  - Another (turning OSC off without closing its TCP connections) hung the server: the I/O thread still had
+    reads pending, so `Net::stop()`'s join never returned and the PATCH that turned OSC off never answered.
+    `Net::stop()` now ends with `io_.stop()`, so neither turning OSC off nor quitting can wait on a pending
+    handler; the e2e's requests have a time limit; and the log says each connection was closed.
+  - Touched beyond this WP's list: `server-config-e2e.js` and the e2e README (both now in §2's table), and WP2's
+    `service-plugins-e2e.js`, since the real plugin is in every build.
+
+  Left for later WPs:
+  - WP6: the address map replaces "LivePlay has no OSC address …"; `/liveplay/alwaysReply`; the `read` role
+    refusing writes.
+  - WP8: per-client byte budgets replace the 1 MiB TCP send cap; `maxPatternsPerClient` and
+    `clientBytesPerSecond` are parsed and not yet used.
+  - WP12: macOS's `SO_REUSEADDR` (open item in the overview); whether to refuse `osc.port` equal to the
+    server's port or 4481 on save; `SO_EXCLUSIVEADDRUSE` on Windows (for review).
+  - Not verified: macOS (Clang), and the e2e suites on Linux (the harness above stands in for the network part).
 
 ### WP6: Address map, dispatcher, tunnel
 
@@ -1184,7 +1272,8 @@ oscsend localhost 4482 /liveplay/subscribe s '/liveplay/cue/current/{name,remain
 oscsend localhost 4482 /liveplay/go f 1.0        # press
 oscsend localhost 4482 /liveplay/go f 0.0        # release: nothing happens
 
-# Node helper (WP5 adds it): node server/tests/e2e/lib/osc.js send 127.0.0.1 4482 /liveplay/ping s hello
+# Node helper, printing what comes back within a second (T F N I take a placeholder value):
+node server/tests/e2e/lib/osc.js send 127.0.0.1 4482 /liveplay/ping s hello   # → /liveplay/pong ,s hello
 ```
 
 GUI: Protokol (Hexler) to watch traffic; TouchOSC to try faders and buttons against real press/release behaviour.

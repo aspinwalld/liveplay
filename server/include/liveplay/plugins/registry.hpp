@@ -30,12 +30,17 @@ using ServicePluginFactory = std::unique_ptr<ServicePlugin> (*)();
 // The plugins this build ships, in start order.
 const std::vector<ServicePluginFactory>& builtin_service_plugins();
 
+// The OSC control interface (src/plugins/osc/, docs/osc/). Every build has
+// it; it is off until an administrator turns it on.
+std::unique_ptr<ServicePlugin> make_osc_service_plugin();
+
 // Built only with -DLIVEPLAY_TEST_SERVICE_PLUGIN=ON (src/plugins/test_service.cpp):
 // a plugin with a worker thread and nothing else, for the suites that check
 // this framework. LIVEPLAY_TEST_SERVICE in the environment makes it fail on
 // purpose: "throw-create", "throw-start", "throw-stop" or "throw-apply".
-// LIVEPLAY_TEST_SERVICE_ID gives it another id than "test" ("osc", to stand
-// in for the OSC plugin).
+// LIVEPLAY_TEST_SERVICE_ID gives it another id than "test". As "osc" it
+// stands in for the OSC plugin, which that build then leaves out (two
+// plugins can't share an id).
 std::unique_ptr<ServicePlugin> make_test_service_plugin();
 
 class ServiceRegistry {
