@@ -43,6 +43,7 @@ struct Client {
     Role              role = Role::control;
     std::uint16_t     reply_port = 0;  // UDP: where replies go; 0 = `port` (/liveplay/replyPort)
     std::string       token;           // the API token it connected with; never logged
+    bool              always_reply = false;   // /liveplay/alwaysReply 1: "ok" for commands too
     std::string       framing;         // TCP: "slip" or "lengthPrefix" once it has spoken
     Clock::time_point admitted{};
     Clock::time_point last_seen{};

@@ -19,6 +19,7 @@
 // =============================================================================
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -47,9 +48,15 @@ public:
     // `bearer` sends that API token instead of the plugin's own credential, so
     // a command acts as the client that sent it. Blocks until the answer (or
     // its timeout); never call it from a thread that must not block.
+    //
+    // `timeout` is how long to wait for the answer; without one, the client's
+    // own (2 s for the server's). Some routes are slow by design: a play waits
+    // up to 20 s for a cue that is still decoding, so a caller that fires cues
+    // asks for longer rather than reporting "no answer" for a cue that starts.
     virtual ApiResponse request(std::string_view method, std::string_view path,
                                 const nlohmann::json* body = nullptr,
-                                std::string_view bearer = {}) = 0;
+                                std::string_view bearer = {},
+                                std::optional<std::chrono::milliseconds> timeout = std::nullopt) = 0;
 
     // A WebSocket command as the API defines it, e.g.
     // {"type": "set_next_item", "item_uuid": "..."}, checked against the same
@@ -58,7 +65,9 @@ public:
     // refused (`body` is the {"type": "error", "message": ...} a socket would
     // get), and 401 without a valid credential. The commands that set
     // something about one connection (set_locale, set_meter_hz, set_view,
-    // set_analyser) are refused: there is no connection here.
+    // set_analyser) are refused: there is no connection here. It runs in this
+    // thread, in the server, so it has no timeout: it returns when the command
+    // has run, as a socket's command would.
     virtual ApiResponse command(const nlohmann::json& ws_message,
                                 std::string_view bearer = {}) = 0;
 

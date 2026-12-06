@@ -63,9 +63,14 @@ server/src/plugins/
     net.cpp          UDP socket, TCP acceptor and sessions, framing, rebind and retry, the lease sweep
     lanes.cpp        each client's messages in order, several clients in parallel
     replies.cpp      /liveplay/reply/... messages
-    dispatch.cpp     address resolution, patterns, trigger rule, coercion, replies, tunnel
-    address_map.cpp  loads the embedded osc.json; handler registry
-    handlers_*.cpp   one file per area: transport, cue, cart, bus, dsp, master, project, system
+    dispatch.cpp     address resolution, patterns (D-12), the session addresses, running handlers, replies
+    address_map.cpp  loads the embedded osc.json: lookups, placeholders, which addresses a pattern could reach
+    args.cpp         the trigger rule, keyed parameters, coercion (§3.2)
+    space.cpp        the show as one message sees it: cue numbers, carts, buses, a pattern's targets
+    handlers.cpp     the handler table, checked against osc.json; the API's answers as outcomes; fades
+    handlers_*.cpp   one file per area: transport, cue, cart, bus, master (and Preview), project; later
+                     (what later WPs answer until then)
+    tunnel.cpp       /liveplay/api and its deny-list (§3.5)
     state.cpp        state model: frames → leaf values, diffing, derived values (next, remaining)
     subs.cpp         subscriptions, broadcast destinations, rate classes, coalescing, flush
     control.cpp      continuous-control coalescing and the live + settle writer (D-15)
@@ -77,6 +82,7 @@ server/tests/service_registry_test.cpp  CTest unit suite for the service-plugin 
 server/tests/service_principal_test.cpp CTest unit suite for the in-memory service principal
 server/tests/server_config_test.cpp     CTest unit suite for liveplay.json's `osc` object
 server/tests/e2e/lib/osc.js             tiny OSC encoder/decoder for Node tests (no npm dependency)
+server/tests/e2e/lib/osc-harness.js     what the OSC suites from WP6 on share: a scratch server, REST, OSC clients
 server/tests/e2e/osc-*.js               integration suites (§8)
 server/tests/e2e/service-plugins-e2e.js the registry in a real server (needs the test-plugin build)
 server/tests/e2e/osc-apiclient-e2e.js   the ApiClient in a real server, through the test plugin (same build)
@@ -90,7 +96,7 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 
 | File | WP | Change |
 |---|---|---|
-| `server/CMakeLists.txt` | 1, 2, 3, 4, 5 | New targets; embed `osc.json`; tests |
+| `server/CMakeLists.txt` | 1, 2, 3, 4, 5, 6 | New targets; embed `osc.json` (6); tests |
 | `server/include/liveplay/events/osc.hpp`, `server/src/events/osc.cpp` | 1 | Become thin forwards to `liveplay/osc/codec.hpp`; event plugins must behave identically |
 | `server/src/main.cpp` | 2, 3, 4 | Start service plugins after `ControlServer::start()`, stop them before it stops (2); hand them the real `ApiClient` (3); their settings source, and the registry to the control server (4) |
 | `server/include/liveplay/net/control_server.hpp`, `server/src/net/control_server.cpp` | 3, 4, 4b | Virtual sessions; WS-command entry without a socket; `GET /api/osc/status`; `POST /api/buses/<id>/send` and bus `number` in the bus routes (4b) |
@@ -98,8 +104,9 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 | `server/include/liveplay/core/server_config.hpp`, `server/src/core/server_config.cpp` | 4 | Structured `osc` object; live apply |
 | `server/include/liveplay/core/project_state.hpp`, `server/src/core/project_state.cpp` | 4b | Bus `number` only (see "must not be touched") |
 | `client/app/components/MixerStrip.vue`, `BusMenu.vue`, `client/app/types/project.ts`, `client/locales/*.json`, `client/tests/mixer-regression-tests.js` | 4b | The number on the strip; Renumber in the strip menu |
+| `docs-site/scripts/check-api-reference.mjs` | 6 | A service plugin's `{"type", …}` is a WebSocket command it sends, not a frame the server emits; each must be a command the server takes |
 | `docs-site/public/api/reference.json` | 4, 4b, 5 | Catalog the new routes (`check-api-reference.mjs` requires it); the OSC plugin's `status` (5) |
-| `server/tests/e2e/server-config-e2e.js`, `server/tests/e2e/README.md` | 4, 5 | The `osc` object (4); the real plugin in a release build (5) |
+| `server/tests/e2e/server-config-e2e.js`, `server/tests/e2e/README.md` | 4, 5, 6 | The `osc` object (4); the real plugin in a release build (5); the README's rows for WP6's suites (6) |
 | `client/app/components/SettingsPane*.vue`, `client/locales/*.json`, `client/tests/settings-form-placement-tests.js` | 11 | Settings > OSC |
 | `.github/workflows/*.yml` | 12 | One job running the Node checks, added at the end of the OSC work (D-32); **ask the user first** |
 | `docs/README.md`, `docs-site/app/data/releases.ts` | 12 | Index entry, 2.7 notes |
@@ -246,10 +253,12 @@ struct ApiResponse { int status = 0; nlohmann::json body; std::string error; };
 class ApiClient {                       // the plugin's only window onto LivePlay
 public:
     virtual ~ApiClient() = default;
-    // REST through the front door. `bearer` overrides the service principal (per-OSC-client token).
+    // REST through the front door. `bearer` overrides the service principal (per-OSC-client token);
+    // `timeout` overrides the 2 s limit for this call (D-37).
     virtual ApiResponse request(std::string_view method, std::string_view path,
                                 const nlohmann::json* body = nullptr,
-                                std::string_view bearer = {}) = 0;
+                                std::string_view bearer = {},
+                                std::optional<std::chrono::milliseconds> timeout = std::nullopt) = 0;
     // A WebSocket command (e.g. set_next_item) as the API defines it.
     virtual ApiResponse command(const nlohmann::json& ws_message, std::string_view bearer = {}) = 0;
     // Frames exactly as a WebSocket session receives them. The callback must only enqueue: it may run
@@ -294,9 +303,11 @@ What the `ApiClient` (`net/api_client_local.hpp`, WP3) does, beyond the signatur
 
 - `request()` is a real HTTP request to the control server's bind address (127.0.0.1 for a wildcard bind), so
   `AuthGuard` admits, refuses and masks it as it would a LAN client. The path is sent as given (percent-encode
-  what needs it); one with spaces, control or non-ASCII characters is refused with status 0. Timeout 2 s.
-  A request that got no answer reports status 0 and is never retried, since it may have run. Connections are
-  kept open between requests (at most 8, each for at most 2 s idle, inside Crow's 5 s).
+  what needs it); one with spaces, control or non-ASCII characters is refused with status 0. Timeout 2 s, unless
+  the call names its own (WP6: 25 s for the calls that may wait on a cue still decoding, and for the tunnel); the
+  error then says what the limit was. A request that got no answer reports status 0 and is never retried, since
+  it may have run, and its connection is not used again. Connections are kept open between requests (at most 8,
+  each for at most 2 s idle, inside Crow's 5 s).
 - Credential: the `bearer` argument when given; else, with the login on, the service principal (an API token
   named "OSC" that exists only in memory: `UserStore::issue_service_token`); with the login off, none.
 - `command()` runs `ControlServer::run_command`: status 200 (body: the reply a socket would get, or null),
@@ -1080,6 +1091,92 @@ its own commit/PR).
 - **Tests:** `osc_address_test`, `osc_coerce_test` (unit); `osc-commands-e2e.js`; `osc-parity-e2e.js` walks
   `osc.json` and exercises every curated command and every tunnel entry against a scratch show built with
   `PUT /api/project/document`.
+- **Status:** done 2026-12-06. What was built (the user's decisions, and the choices for review: D-37):
+  - `src/plugins/osc/`, new:
+    - `address_map`: `osc.json`, compiled in (CMake writes it into `generated/osc_map_data.cpp`, and editing the
+      file reconfigures) and parsed once: lookups with placeholders and mirrored forms, the catalog's routes, and
+      which addresses a pattern could reach.
+    - `args`: the trigger rule, keyed parameters and coercion (§3.2).
+    - `space`: the show as one message sees it, each part read at most once: cue numbers from
+      `indexDisplayStart`, `selected`/`next`/`current`, carts and their pages, buses by role, number and id, and a
+      pattern's concrete targets.
+    - `handlers` (the table, checked against `osc.json`; the API's answers as outcomes; fades) and
+      `handlers_transport`, `_cue`, `_cart`, `_master` (with Preview), `_bus` and `_project`: a handler for every
+      command address (78 with their forms). `handlers_later`: what WP7, WP8 and WP10 will answer, and what only
+      LivePlay sends.
+    - `tunnel`: `/liveplay/api` and its deny-list (§3.5).
+  - `dispatch` now resolves every address: a literal or a pattern (D-12); the role and login checks; the handler,
+    run as the client (its API token, with the login on); the reply, `ok` only after `/liveplay/alwaysReply`. The
+    plugin refuses to start if `osc.json` and the build's handlers disagree.
+  - `ApiClient::request` takes a time limit for one call (D-37). `LocalApiClient` says the limit in its error,
+    and doesn't reuse a connection that gave up.
+  - `osc.json`: `cart.stop` and `cart.stop_cut` also cover the cue's stop route, which they use with a fade or a
+    cut.
+
+  Where the build differs from this guide:
+  - §2's layout named `handlers_dsp` and `handlers_system`: the DSP addresses are leaves (WP7), and
+    `/liveplay/version` stayed in `dispatch`. `args`, `space`, `tunnel` and `handlers_later` are new. The layout
+    now says so.
+  - §3.2's table takes nothing after a value address's value, but `osc.json` gives `/liveplay/select/step` a keyed
+    `scope`, so a value address takes keyed pairs after its value where the map names them.
+  - §3.4 and §3.5 show `status` as `ok` or `error`. A refusal by role or login, and the API's own 401 or 403 (the
+    tunnel's included), is `denied`, as WP5's `/liveplay/connect` already answered.
+  - A `/liveplay/reply/…` sent to LivePlay is dropped, not refused (D-37). The other addresses only LivePlay sends
+    are refused.
+  - Touched beyond this WP's list: `docs-site/scripts/check-api-reference.mjs` (now in §2's table). It read the
+    plugin's `{"type", "set_next_item"}` as a frame the server emits. Inside `server/src/plugins/` such a literal
+    is now a command the plugin sends, and must be one the server takes (both checked with a planted source).
+
+  Test results:
+  - `osc_address_test` (116 checks, new: the map against its handlers, `could_match` against the pattern matcher,
+    the show's numbering, every command's request through a fake API, the tunnel's deny-list against the rules
+    read from `control_server.cpp`) and `osc_coerce_test` (40, new) pass under MSVC `/W4`, every plugin file
+    recompiled with no warning. CTest: 25 suites.
+  - `osc-commands-e2e.js` (83 checks, new) and `osc-parity-e2e.js` (136, new: the 78 command forms each against
+    its covers, from the same state; 47 tunnel and internal routes against REST; every excluded HTTP route
+    refused without a request) pass against a release build.
+  - `osc-apiclient-e2e.js` (56: three new checks that a call's own limit holds, says so, and leaves the pool
+    usable), `osc-net-e2e.js` (103), `service-plugins-e2e.js` (38), `server-config-e2e.js` (85 on the release
+    build, 86 on the test-plugin build) and `stability-e2e.js` (19, both builds) pass. The Node checks pass:
+    `check-osc-map.mjs` (its isolation scan covers the OSC library's and plugin's 37 files), its 20 teeth, and
+    `check-api-reference.mjs`.
+  - 49 of 49 planted bugs caught, each by the check written for it: 17 by `osc_address_test` alone, 14 by
+    `osc-commands-e2e.js` alone, 5 by `osc_coerce_test` alone, 8 by the address test and the commands e2e, 2 by
+    the address test and the parity e2e, 2 by all three, 1 by the coerce test and the commands e2e. The first run
+    caught 45. Of the four it missed, one was the runner's expectation (the bug was caught, by other checks), and
+    three were gaps, now closed: nothing checked that the tunnel answers with `alwaysReply` off, that the API's
+    401 and 403 through the tunnel are `denied`, or that a value address's 0 still runs (`seek 0` would have
+    been ignored as a button's release). Sources byte-identical after.
+  - On Linux (GCC 15.2, WSL), `osc_address_test`, `osc_coerce_test`, `osc_clients_test` and the service-registry
+    suite pass under ASan+UBSan and under TSan, and every plugin file WP6 added or changed, and
+    `test_service.cpp`, compiles with the server's warning flags and no warning (`api_client_local.cpp` was
+    built by MSVC only). The WP5 scratch harness, extended (not in the repo), drives GO, a release, a
+    pattern, D-12 and the tunnel through the real plugin with a stub `ApiClient`, then four clients at once
+    sending 80 messages each without waiting, on all four lanes: 43 checks pass under both sanitizers.
+
+  Found on the way:
+  - Crow logs `[ERROR] … buffer write error` when a client hangs up before its answer is written, which the 1 ms
+    check does on purpose. `osc-apiclient-e2e.js`'s "no error was logged" now allows that one line.
+  - Buses survive `PUT /api/project/document`, so the parity suite reuses its bus rather than adding one per
+    reset. Its refused-route probes ran into the 20-a-second error budget and are paced at 70 ms.
+  - `/api/events/test` answers within 50 ms, so the limit check waits on `waveform_path` over a 5-minute WAV.
+  - In the harness's burst (324 datagrams at once, the I/O thread slowed by a sanitizer), Linux dropped 13 to 90
+    of them for a full receive buffer before the plugin read them: its UDP socket has the OS default (212,992
+    bytes in this WSL). Every datagram the plugin read was answered, and its own counters show no loss.
+  - GCC 15.2 warns `-Wmaybe-uninitialized` inside libstdc++'s `<regex>` (which `address_map` uses for the map's
+    placeholder patterns), but only with a sanitizer on: a five-line file using `std::regex` gets the same
+    warnings, and `address_map.cpp` built with the server's flags at `-O2` or `-O3` gets none. GCC's TSan
+    builds also warn that `atomic_thread_fence` isn't supported (`-Wtsan`, from asio, the logger and the codec),
+    as before WP6.
+
+  Left for later WPs:
+  - WP7: every leaf, read or written, and the eight queries (until then an error naming WP7). Preview's mono
+    toggle reads the summary, then sets the opposite, so two clients toggling at the same moment can both set the
+    same value; the route takes a state, not a toggle.
+  - WP8: subscriptions (an error naming WP8 until then); `maxPatternsPerClient`; whether the UDP socket should
+    ask for a larger receive buffer (`SO_RCVBUF`) than the OS default, beside the per-client budgets. WP10:
+    meters.
+  - Not verified: macOS (Clang), and the e2e suites on Linux (the WSL harness stands in for them).
 
 ### WP7: State model and reads
 

@@ -22,8 +22,10 @@ liveplay::osc::Message reply_message(std::string_view sent, std::string_view sta
 }
 
 liveplay::osc::Message error_message(std::string_view sent, std::string_view status,
-                                     std::string_view message) {
-    return reply_message(sent, status, nlohmann::json{{"message", std::string{message}}});
+                                     std::string_view message, int http) {
+    nlohmann::json data{{"message", std::string{message}}};
+    if (http > 0) data["http"] = http;
+    return reply_message(sent, status, data);
 }
 
 } // namespace liveplay::plugins::osc

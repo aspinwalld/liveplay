@@ -30,8 +30,9 @@ std::string reply_address(std::string_view sent);
 liveplay::osc::Message reply_message(std::string_view sent, std::string_view status,
                                      const nlohmann::json& data);
 
-// An error reply: data is {"message": message}.
+// An error reply: data is {"message": message}, plus {"http": n} when the
+// API answered with status n (§3.4).
 liveplay::osc::Message error_message(std::string_view sent, std::string_view status,
-                                     std::string_view message);
+                                     std::string_view message, int http = 0);
 
 } // namespace liveplay::plugins::osc

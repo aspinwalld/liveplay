@@ -26,7 +26,8 @@
 //                 order, appended about every 100 ms
 //   requests/     a test drops <name>.json here (written under another name
 //                 and renamed, so it is never read half-written):
-//                   {"kind": "request", "method", "path", "body"?, "bearer"?}
+//                   {"kind": "request", "method", "path", "body"?, "bearer"?,
+//                    "timeoutMs"?}
 //                   {"kind": "command", "message", "bearer"?}
 //                   {"kind": "token_is_api", "bearer"}
 //                   {"kind": "auth_required"}
@@ -203,8 +204,11 @@ private:
         };
         if (kind == "request") {
             const json* body = r.contains("body") ? &r["body"] : nullptr;
+            std::optional<std::chrono::milliseconds> timeout;
+            if (r.contains("timeoutMs") && r["timeoutMs"].is_number_integer())
+                timeout = std::chrono::milliseconds{r["timeoutMs"].get<long long>()};
             return answer(api_->request(r.value("method", std::string{"GET"}),
-                                        r.value("path", std::string{}), body, bearer));
+                                        r.value("path", std::string{}), body, bearer, timeout));
         }
         if (kind == "command") return answer(api_->command(r.at("message"), bearer));
         if (kind == "token_is_api") {

@@ -147,7 +147,8 @@ LocalApiClient::~LocalApiClient() = default;
 const std::string& LocalApiClient::endpoint() const { return pool_->endpoint; }
 
 plugins::ApiResponse LocalApiClient::request(std::string_view method, std::string_view path,
-                                             const json* body, std::string_view bearer) {
+                                             const json* body, std::string_view bearer,
+                                             std::optional<std::chrono::milliseconds> timeout) {
     if (!sendable_target(path))
         return {0, nullptr, "a request path must start with '/' and have no spaces, control "
                             "characters or unencoded non-ASCII characters"};
@@ -170,6 +171,13 @@ plugins::ApiResponse LocalApiClient::request(std::string_view method, std::strin
     constexpr const char* kJson = "application/json";
 
     auto client = pool_->take();
+    // Set on every request: a kept connection may last have waited longer
+    // (or shorter) for someone else. Connecting to this server stays at the
+    // client's own limit: it is on this machine, so a slow connect is no
+    // connect at all.
+    const auto wait = timeout && timeout->count() > 0 ? *timeout : pool_->timeout;
+    client->set_read_timeout(wait);
+    client->set_write_timeout(wait);
     httplib::Result res;
     if (verb == "GET")         res = client->Get(target, headers);
     else if (verb == "POST")   res = client->Post(target, headers, payload, kJson);
@@ -182,7 +190,8 @@ plugins::ApiResponse LocalApiClient::request(std::string_view method, std::strin
     // sent again.
     if (!res)
         return {0, nullptr, "the control server at " + pool_->endpoint + " did not answer (" +
-                                httplib::to_string(res.error()) + ")"};
+                                httplib::to_string(res.error()) + "; the limit was " +
+                                std::to_string(wait.count()) + " ms)"};
     plugins::ApiResponse out;
     out.status = res->status;
     out.body   = body_of(res->body);

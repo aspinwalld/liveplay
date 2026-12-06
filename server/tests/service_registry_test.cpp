@@ -160,7 +160,8 @@ static std::unique_ptr<ServicePlugin> make_scripted() {
 
 class FakeApi final : public ApiClient {
 public:
-    ApiResponse request(std::string_view, std::string_view, const json*, std::string_view) override { return {}; }
+    ApiResponse request(std::string_view, std::string_view, const json*, std::string_view,
+                        std::optional<std::chrono::milliseconds>) override { return {}; }
     ApiResponse command(const json&, std::string_view) override { return {}; }
     FrameSubscription on_frame(std::function<void(std::string)>) override { return {nullptr, [](void*) {}}; }
     bool auth_required() override { return false; }

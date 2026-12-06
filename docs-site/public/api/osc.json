@@ -929,14 +929,14 @@
       "kind": "trigger",
       "params": { "fade": "float" },
       "handler": "cart.stop",
-      "covers": ["POST /api/transport/cart/<int>/<int>/stop", "POST /api/transport/cart/<int>/stop"],
+      "covers": ["POST /api/transport/cart/<int>/<int>/stop", "POST /api/transport/cart/<int>/stop", "POST /api/project/items/<string>/stop"],
       "since": "2.7.0"
     },
     {
       "address": "/liveplay/cart/<p.c>/stop/cut",
       "kind": "trigger",
       "handler": "cart.stop_cut",
-      "covers": ["POST /api/transport/cart/<int>/<int>/stop", "POST /api/transport/cart/<int>/stop"],
+      "covers": ["POST /api/project/items/<string>/stop"],
       "since": "2.7.0"
     },
     {

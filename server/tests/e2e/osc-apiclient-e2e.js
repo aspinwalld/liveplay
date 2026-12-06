@@ -280,6 +280,20 @@ const tally = (frames) => {
     ok('a REST read answers', r.status === 200 && r.body?.project !== undefined, `HTTP ${r.status}`);
     r = await pluginRequest('GET', '/api/state summary');
     ok('a path that can\'t be sent is refused before sending', r.status === 0 && /path/.test(r.error), short(r));
+    {
+      // A call's own time limit (OSC WP6): the waveform of five minutes of
+      // audio takes longer than 1 ms to read, and well under the default 2 s.
+      const long = path.join(showDir, 'long.wav');
+      writeWav(long, 300);
+      const wf = `/api/waveform_path?path=${encodeURIComponent(long.replace(/\\/g, '/'))}&buckets=100`;
+      r = await viaPlugin({ kind: 'request', method: 'GET', path: wf, timeoutMs: 1 });
+      ok('a call given 1 ms gives up, and says what the limit was', r.status === 0 && /the limit was 1 ms/.test(r.error || ''),
+         short(r));
+      r = await viaPlugin({ kind: 'request', method: 'GET', path: wf });
+      ok('...the same call, with the default limit, answers', r.status === 200, `HTTP ${r.status} ${short(r.error)}`);
+      r = await pluginRequest('GET', '/api/state/summary');
+      ok('...and the connection that gave up isn\'t used again', r.status === 200, `HTTP ${r.status} ${short(r.error)}`);
+    }
     r = await viaPlugin({ kind: 'auth_required' });
     ok('with no accounts, no login is required', r.value === false, short(r));
 
@@ -418,7 +432,11 @@ const tally = (frames) => {
        inOrder(log, ['(OSC) closed', "Service plugin 'test' stopped.", 'Control server stopped.', 'Bye.']));
     ok("the plugin's commands are logged under its name", log.includes('Client (OSC) -> Server'));
     ok('its credential never appears in the log', !!serviceId && !log.includes(`lpk1_${serviceId}_`), serviceId);
-    ok('no error was logged', !/\[ERROR\]/.test(log), (log.split(/\r?\n/).find(l => l.includes('[ERROR]')) || '').slice(0, 160));
+    // But one: the call given 1 ms hung up, so Crow couldn't write its answer.
+    const errors = log.split(/\r?\n/).filter(l => l.includes('[ERROR]'));
+    const unasked = errors.filter(l => !/\[Crow\] asio\.system:\d+ - buffer write error/.test(l));
+    ok('no error was logged but Crow\'s, for the call that gave up', unasked.length === 0 && errors.length <= 1,
+       (unasked[0] || errors.join(' | ')).slice(0, 160));
   } catch (e) {
     ok('ran to the end', false, e?.stack ?? String(e));
   } finally {

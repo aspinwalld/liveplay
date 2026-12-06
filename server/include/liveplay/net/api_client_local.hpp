@@ -37,7 +37,8 @@ public:
     // wildcard bind ("0.0.0.0", "::" or empty) is reached on loopback; any
     // other address is used as it is, since a server bound to one interface
     // does not answer on 127.0.0.1. `principal` names the service principal
-    // in the log and wherever the API reports who made a change.
+    // in the log and wherever the API reports who made a change. `timeout` is
+    // how long a request waits for its answer when its caller names no other.
     LocalApiClient(ControlServer& server, core::UserStore& users,
                    const std::string& bind_address, std::uint16_t port,
                    std::string principal,
@@ -49,7 +50,8 @@ public:
 
     plugins::ApiResponse request(std::string_view method, std::string_view path,
                                  const nlohmann::json* body = nullptr,
-                                 std::string_view bearer = {}) override;
+                                 std::string_view bearer = {},
+                                 std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
     plugins::ApiResponse command(const nlohmann::json& ws_message,
                                  std::string_view bearer = {}) override;
     plugins::FrameSubscription on_frame(std::function<void(std::string frame)> cb) override;

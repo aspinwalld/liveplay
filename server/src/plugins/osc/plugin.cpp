@@ -97,6 +97,11 @@ public:
     std::string id() const override { return "osc"; }
 
     void start(ApiClient& api, const json& config) override {
+        // OSC on or off: the embedded osc.json and this build must agree on
+        // every handler (OSC_DEV_GUIDE §5.2). A throw is logged by the
+        // registry, which leaves the plugin off.
+        if (const std::string why = Dispatcher::check_handlers(); !why.empty())
+            throw std::runtime_error("OSC can't start: " + why);
         api_      = &api;
         settings_ = Settings::from_json(config);
         if (settings_.enabled) turn_on();

@@ -52,15 +52,20 @@ const dispatch = control.slice(dispatchStart, control.indexOf('CROW_ROUTE', disp
 const commands = new Set([...dispatch.matchAll(/\btype\s*==\s*"([^"]+)"/g)].map(m => m[1]));
 const events = new Set();
 const patches = new Set();
+const pluginCommands = new Set();
 for (const [path, content] of sourceFiles) {
   // Discovery emits a UDP beacon, not a WebSocket frame.
   if (path === 'server/src/net/discovery.cpp') continue;
-  for (const match of content.matchAll(/\{\s*"type"\s*,\s*"([^"]+)"/g)) events.add(match[1]);
+  // A service plugin is a client of the WebSocket API: a {"type", …} it builds is a command it sends
+  // (ApiClient::command), never a frame the server emits.
+  const asClient = path.startsWith('server/src/plugins/');
+  for (const match of content.matchAll(/\{\s*"type"\s*,\s*"([^"]+)"/g)) (asClient ? pluginCommands : events).add(match[1]);
   // These are the current frame-building variables; schema entry.type is HTTP metadata.
   for (const match of content.matchAll(/\b(?:payload|evt|patch)\s*\["type"\]\s*=\s*"([^"]+)"/g)) events.add(match[1]);
   for (const match of content.matchAll(/\{\s*"op"\s*,\s*"([^"]+)"|\["op"\]\s*=\s*"([^"]+)"/g)) patches.add(match[1] || match[2]);
 }
 same(commands, unique(data.websocket.commands.map(e => e.type), 'command'), 'Client command coverage');
+for (const type of pluginCommands) assert(commands.has(type), `A service plugin sends "${type}", which isn't a WebSocket command`);
 same(events, unique(data.websocket.events.map(e => e.type), 'event'), 'Server frame coverage');
 same(patches, unique(data.websocket.patches.map(e => e.op), 'patch operation'), 'Document notification coverage');
 
@@ -99,6 +104,7 @@ for (const entry of allEntries) {
 }
 console.log(`HTTP: ${registrations} application registrations, ${registered.length} method/path pairs; plus 1 Crow static route = ${catalogRoutes.length} documented.`);
 console.log(`WebSocket: ${commands.size} commands, ${events.size} server frame types, ${patches.size} doc_patch operations; all documented.`);
+console.log(`Service plugins send ${pluginCommands.size} command type(s) (${[...pluginCommands].sort().join(', ') || 'none'}); all ones the server takes.`);
 console.log(`Catalog: ${data.schemas.length} shared schemas; field tables, envelopes and schema references valid.`);
 console.log(`Endpoint detail sections: ${sectionCount}; schema references and request examples valid.`);
 console.log('Crow implicit behavior is reviewed separately; this check does not parse arbitrary C++ or verify live behavior.');
