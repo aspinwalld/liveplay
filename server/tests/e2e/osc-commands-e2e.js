@@ -1,7 +1,8 @@
 // The OSC interface's commands (OSC WP6) in a real server, over UDP and TCP:
 //   * the address map: an address it doesn't have, a cart named without its
-//     page, arguments that are wrong, the addresses later work answers, what
-//     only LivePlay sends; a reply sent back to it is dropped, never answered;
+//     page, arguments that are wrong, a leaf and a query (WP7), the addresses
+//     later work answers, what only LivePlay sends; a reply sent back to it
+//     is dropped, never answered;
 //   * a trigger's release (0, F) is ignored; "ok" only after
 //     /liveplay/alwaysReply 1;
 //   * cue numbers as the show displays them (indexDisplayStart), into
@@ -90,10 +91,12 @@ const { ok, sleep, short, rest, reply, S, F, I, OSC } = H;
     ok('a keyed parameter it doesn\'t take, named', j.status === 'error' && /"fadee"/.test(j.data?.message), short(j));
     await ask('/liveplay/stop_all', [S('fade'), F(-2)]);
     ok('a negative fade', j.status === 'error' && /0 or more/.test(j.data?.message), short(j));
-    await ask('/liveplay/cue/1/transport');
-    ok('a leaf answers that it comes later (WP7)', j.status === 'error' && /WP7/.test(j.data?.message), short(j));
+    m = await a.ask('/liveplay/cue/1/transport');
+    ok('a leaf answers its value on its own address (WP7)',
+       m?.address === '/liveplay/cue/1/transport' && m.args[0]?.value === 'stopped', m && JSON.stringify(m.args));
     await ask('/liveplay/state');
-    ok('...and a query', m?.address === '/liveplay/reply/state' && j.status === 'error' && /WP7/.test(j.data?.message), short(j));
+    ok('...and a query on /liveplay/reply/… (WP7)', m?.address === '/liveplay/reply/state' && j.status === 'ok' &&
+       j.data?.project?.name === 'osc-commands', short(j));
     await ask('/liveplay/subscribe', [S('//')]);
     ok('...and a subscription (WP8)', j.status === 'error' && /WP8/.test(j.data?.message), short(j));
     await ask('/liveplay/pong');
@@ -230,6 +233,10 @@ const { ok, sleep, short, rest, reply, S, F, I, OSC } = H;
     ok('...nor stop by pattern', j.status === 'denied', short(j));
     await ask('/liveplay/cue/1/name', [S('renamed')]);
     ok('...nor write a leaf', j.status === 'denied', short(j));
+    m = await a.ask('/liveplay/cue/1/name');
+    ok('...but may read one', m?.address === '/liveplay/cue/1/name' && m.args[0]?.value === 'One', m && JSON.stringify(m.args));
+    await ask('/liveplay/cue/*/name', [S('renamed')]);
+    ok('...or write by pattern', j.status === 'denied', short(j));
     await ask('/liveplay/api', [S('GET'), S('/api/state/summary')]);
     ok('...but may GET through the tunnel', m?.address === '/liveplay/reply/api' && j.status === 'ok' && j.data?.http === 200, short(j));
     await ask('/liveplay/api', [S('GET'), S('/api/transport/go')]);

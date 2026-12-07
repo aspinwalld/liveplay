@@ -3,6 +3,8 @@
 // =============================================================================
 #include "space.hpp"
 
+#include "values.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -77,6 +79,10 @@ Target literal_target(const AddressMap::Match& m) {
     else if (const auto s = m.value("<slot>"); !s.empty()) t.label = "cart slot " + s;
     else if (const auto b = m.value("<bus>"); !b.empty()) t.label = "bus " + b;
     else if (const auto id = m.value("<id>"); !id.empty()) t.label = "bus " + id;
+    else if (const auto o = m.value("<out>"); !o.empty()) t.label = "output " + o;
+    else if (const auto k = m.value("<key>"); !k.empty()) t.label = "setting " + k;
+    if (const auto d = m.value("<dest>"); !d.empty()) t.label += " send to bus " + d;
+    if (const auto n = m.value("<band>"); !n.empty()) t.label += " EQ band " + n;
     return t;
 }
 
@@ -103,8 +109,23 @@ std::string current_cue(const json& summary) {
     return {};
 }
 
-const json* Show::read(const char* path, const char* what, Cached& slot, std::string& why) {
-    if (!slot.tried) {
+const Document* Show::document(std::string& why) {
+    if (!document_ && document_error_.empty()) {
+        document_ = state_ ? state_->document(document_error_) : read_document(api_, document_error_);
+        if (!document_ && document_error_.empty()) document_error_ = "LivePlay's show couldn't be read";
+    }
+    if (!document_) {
+        why = document_error_;
+        return nullptr;
+    }
+    return document_.get();
+}
+
+const json* Show::get(const std::string& path, std::string_view what, std::string& why) {
+    auto it = reads_.find(path);
+    if (it == reads_.end()) {
+        it = reads_.emplace(path, Cached{}).first;
+        Cached& slot = it->second;
         slot.tried = true;
         const ApiResponse r = api_.request("GET", path);
         if (r.status == 200) {
@@ -115,68 +136,38 @@ const json* Show::read(const char* path, const char* what, Cached& slot, std::st
                                   : std::format("LivePlay didn't answer when asked for {} ({})", what, r.error);
         }
     }
-    if (!slot.body) {
-        why = slot.error;
+    if (!it->second.body) {
+        why = it->second.error;
         return nullptr;
     }
-    return &*slot.body;
+    return &*it->second.body;
 }
 
-const json* Show::summary(std::string& why) { return read("/api/state/summary", "its state", summary_, why); }
+const json* Show::summary(std::string& why) { return get("/api/state/summary", "its state", why); }
+
+std::optional<Advance> Show::advance() {
+    if (!state_) return std::nullopt;
+    return state_->advance();
+}
+
+void Show::forget() {
+    document_.reset();
+    document_error_.clear();
+    reads_.clear();
+    carts_.reset();
+    buses_.reset();
+    pages_.reset();
+}
 
 std::optional<int> Show::display_start(std::string& why) {
-    const json* h = read("/api/project/header", "the show's settings", header_, why);
-    if (!h) return std::nullopt;
-    const auto s = h->find("settings");
-    if (s == h->end() || !s->is_object()) return 0;
-    // As the desktop reads it (utils/indexDisplay.ts): a number, whole, at least 0.
-    const auto v = s->find("indexDisplayStart");
-    if (v == s->end() || !v->is_number()) return 0;
-    const double d = v->get<double>();
-    if (!std::isfinite(d) || d < 0) return 0;
-    return static_cast<int>(std::min(std::trunc(d), 1'000'000.0));
+    const Document* d = document(why);
+    if (!d) return std::nullopt;
+    return d->display_start;
 }
 
 const std::vector<CueInfo>* Show::cues(std::string& why) {
-    if (cues_) return &*cues_;
-    std::vector<CueInfo> out;
-    std::vector<int> path;
-    std::size_t base = 0;   // the page's first top-level index
-    const auto walk = [&](auto&& self, const json& items) -> void {
-        if (!items.is_array()) return;
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            const json& it = items[i];
-            path.push_back(static_cast<int>(path.empty() ? base + i : i));
-            if (it.is_object()) {
-                const std::string uuid = str(it, "uuid");
-                const std::string type = str(it, "type");
-                if (!uuid.empty()) out.push_back({uuid, path, type});
-                if (type == "group")
-                    if (const auto c = it.find("children"); c != it.end()) self(self, *c);
-            }
-            path.pop_back();
-        }
-    };
-    // Paged as the API serves it: a show of any length, 1000 items a request.
-    int offset = 0;
-    for (int guard = 0; guard < 10'000; ++guard) {
-        const ApiResponse r =
-            api_.request("GET", std::format("/api/project/items?offset={}&limit=1000", offset));
-        if (r.status != 200 || !r.body.is_object()) {
-            why = r.status ? std::format("LivePlay answered HTTP {} when asked for the playlist", r.status)
-                           : std::format("LivePlay didn't answer when asked for the playlist ({})", r.error);
-            return nullptr;
-        }
-        const json items = r.body.value("items", json::array());
-        const int total = integer(r.body, "total", 0);
-        base = static_cast<std::size_t>(offset);
-        walk(walk, items);
-        const int got = items.is_array() ? static_cast<int>(items.size()) : 0;
-        offset += got;
-        if (got == 0 || offset >= total) break;
-    }
-    cues_ = std::move(out);
-    return &*cues_;
+    const Document* d = document(why);
+    return d ? &d->cues : nullptr;
 }
 
 const std::vector<CartInfo>* Show::carts(std::string& why) {
@@ -193,6 +184,7 @@ const std::vector<CartInfo>* Show::carts(std::string& why) {
             ci.position  = integer(e, "cart", -1);
             ci.item_uuid = str(e, "itemUuid");
             ci.tab       = str(e, "type") == "tab";
+            ci.entry     = &e;
             if (ci.slot >= 0 && ci.page >= 0 && ci.position >= 0) out.push_back(std::move(ci));
         }
     carts_ = std::move(out);
@@ -201,11 +193,11 @@ const std::vector<CartInfo>* Show::carts(std::string& why) {
 
 const std::vector<BusInfo>* Show::buses(std::string& why) {
     if (buses_) return &*buses_;
-    const json* s = summary(why);
-    if (!s) return nullptr;
+    const json* list = get("/api/buses", "the buses", why);
+    if (!list) return nullptr;
     std::vector<BusInfo> out;
-    if (const auto b = s->find("buses"); b != s->end() && b->is_array())
-        for (const auto& e : *b) {
+    if (list->is_array())
+        for (const auto& e : *list) {
             if (!e.is_object()) continue;
             BusInfo bi;
             bi.id = str(e, "id");
@@ -214,6 +206,7 @@ const std::vector<BusInfo>* Show::buses(std::string& why) {
             bi.preview    = flag(e, "preview");
             bi.order      = integer(e, "order", 0);
             bi.mono_check = flag(e, "monoCheck");
+            bi.body       = &e;
             if (!bi.id.empty()) out.push_back(std::move(bi));
         }
     std::stable_sort(out.begin(), out.end(), [](const BusInfo& a, const BusInfo& b) { return a.order < b.order; });
@@ -223,7 +216,7 @@ const std::vector<BusInfo>* Show::buses(std::string& why) {
 
 const std::vector<PageInfo>* Show::pages(std::string& why) {
     if (pages_) return &*pages_;
-    const json* t = read("/api/project/tabs", "the cart pages", tabs_, why);
+    const json* t = get("/api/project/tabs", "the cart pages", why);
     if (!t) return nullptr;
     int default_size = 16;
     if (const auto l = t->find("limits"); l != t->end() && l->is_object())
@@ -238,13 +231,10 @@ const std::vector<PageInfo>* Show::pages(std::string& why) {
     return &*pages_;
 }
 
-std::string Show::number_of(const std::vector<int>& index, int start) const {
-    std::string out;
-    for (const int k : index) {
-        if (!out.empty()) out += '.';
-        out += std::to_string(k + start);
-    }
-    return out;
+std::optional<std::string> Show::number_of(const std::vector<int>& index, std::string& why) {
+    const auto start = display_start(why);
+    if (!start) return std::nullopt;
+    return cue_number(index, *start);
 }
 
 std::optional<std::vector<int>> Show::cue_index(std::string_view number, std::string& why) {
@@ -357,12 +347,38 @@ std::optional<std::string> Show::bus_id(std::string_view spelled, std::string& w
     return std::nullopt;
 }
 
+const BusInfo* Show::bus(std::string_view id, std::string& why) {
+    const auto* list = buses(why);
+    if (!list) return nullptr;
+    for (const auto& b : *list)
+        if (b.id == id) return &b;
+    why = std::format("there is no bus {}", id);
+    return nullptr;
+}
+
+const json* on_air(const json& summary, std::string_view uuid) {
+    const auto playing = summary.find("playing");
+    if (playing == summary.end() || !playing->is_array()) return nullptr;
+    for (const auto& p : *playing)
+        if (p.is_object() && str(p, "itemUuid") == uuid) return &p;
+    return nullptr;
+}
+
 std::optional<std::vector<std::pair<std::string, Target>>> Show::concrete(const Address& a, std::string& why) {
-    std::vector<std::pair<std::string, Target>> out;
-    const auto add = [&](std::vector<std::pair<std::string, std::string>> bound, Target t) {
+    // Every placeholder must be one this enumerates.
+    for (const auto& p : a.parts)
+        if (p.placeholder && p.text != "<cue>" && p.text != "<uuid>" && p.text != "<p.c>" && p.text != "<p>" &&
+            p.text != "<c>" && p.text != "<slot>" && p.text != "<bus>" && p.text != "<id>" && p.text != "<dest>" &&
+            p.text != "<band>" && p.text != "<out>" && p.text != "<key>") {
+            why = std::format("a pattern can't reach {} yet", a.address);
+            return std::nullopt;
+        }
+
+    // What the address is about: a cue, a cart, a bus, an output, a setting.
+    std::vector<Target> subjects;
+    const auto one = [&](Target t, std::vector<std::pair<std::string, std::string>> bound) {
         t.bound = std::move(bound);
-        std::string addr = substitute(a, t.bound);
-        out.emplace_back(std::move(addr), std::move(t));
+        subjects.push_back(std::move(t));
     };
     if (a.has("<cue>")) {
         const auto start = display_start(why);
@@ -370,11 +386,11 @@ std::optional<std::vector<std::pair<std::string, Target>>> Show::concrete(const 
         const json* s = list ? summary(why) : nullptr;
         if (!s) return std::nullopt;
         for (const auto& c : *list) {
-            const std::string n = number_of(c.index, *start);
+            const std::string n = cue_number(c.index, *start);
             Target t;
             t.label = "cue " + n;
             t.item_uuid = c.uuid;
-            add({{"<cue>", n}}, std::move(t));
+            one(std::move(t), {{"<cue>", n}});
         }
         for (const char* word : {"selected", "next", "current"}) {
             std::string ignored;
@@ -382,7 +398,7 @@ std::optional<std::vector<std::pair<std::string, Target>>> Show::concrete(const 
                 Target t;
                 t.label = std::string{"cue "} + word;
                 t.item_uuid = *uuid;
-                add({{"<cue>", word}}, std::move(t));
+                one(std::move(t), {{"<cue>", word}});
             }
         }
     } else if (a.has("<uuid>")) {
@@ -392,50 +408,130 @@ std::optional<std::vector<std::pair<std::string, Target>>> Show::concrete(const 
             Target t;
             t.label = "cue " + c.uuid;
             t.item_uuid = c.uuid;
-            add({{"<uuid>", c.uuid}}, std::move(t));
+            one(std::move(t), {{"<uuid>", c.uuid}});
         }
     } else if (a.has("<p.c>") || a.has("<p>") || a.has("<slot>")) {
         const auto* list = carts(why);
         if (!list) return std::nullopt;
-        for (const auto& c : *list) {
-            const std::string p = std::to_string(c.page + 1), pos = std::to_string(c.position + 1);
+        const auto cart = [&](int slot, int page, int position, const CartInfo* bound) {
+            const std::string p = std::to_string(page + 1), pos = std::to_string(position + 1);
             Target t;
-            t.slot = c.slot;
-            if (!c.tab) t.item_uuid = c.item_uuid;
+            t.slot = slot;
+            if (bound && !bound->tab) t.item_uuid = bound->item_uuid;
             if (a.has("<slot>")) {
-                t.label = "cart slot " + std::to_string(c.slot);
-                add({{"<slot>", std::to_string(c.slot)}}, std::move(t));
-            } else if (a.has("<p.c>")) {
-                t.label = "cart " + p + "." + pos;
-                add({{"<p.c>", p + "." + pos}}, std::move(t));
+                t.label = "cart slot " + std::to_string(slot);
+                one(std::move(t), {{"<slot>", std::to_string(slot)}});
             } else {
                 t.label = "cart " + p + "." + pos;
-                add({{"<p>", p}, {"<c>", pos}}, std::move(t));
+                if (a.has("<p.c>")) one(std::move(t), {{"<p.c>", p + "." + pos}});
+                else one(std::move(t), {{"<p>", p}, {"<c>", pos}});
             }
+        };
+        if (a.kind == Kind::leaf) {
+            // A leaf reads every cart on the wall, an empty one too.
+            const auto* wall = pages(why);
+            if (!wall) return std::nullopt;
+            for (std::size_t p = 0; p < wall->size(); ++p)
+                for (int k = 0; k < (*wall)[p].size; ++k) {
+                    const int slot = (*wall)[p].slot_base + k;
+                    const auto it = std::find_if(list->begin(), list->end(),
+                                                 [&](const CartInfo& c) { return c.slot == slot; });
+                    cart(slot, static_cast<int>(p), k, it == list->end() ? nullptr : &*it);
+                }
+        } else {
+            // A command reaches the bound ones: an empty cart has nothing to do.
+            for (const auto& c : *list) cart(c.slot, c.page, c.position, &c);
         }
     } else if (a.has("<bus>") || a.has("<id>")) {
         const auto* list = buses(why);
         if (!list) return std::nullopt;
         for (const auto& b : *list) {
-            const auto one = [&](const std::string& spelled) {
+            const auto spelled = [&](const std::string& name) {
                 Target t;
-                t.label = "bus " + spelled;
+                t.label = "bus " + name;
                 t.bus_id = b.id;
-                add({{a.has("<bus>") ? "<bus>" : "<id>", spelled}}, std::move(t));
+                one(std::move(t), {{a.has("<bus>") ? "<bus>" : "<id>", name}});
             };
             if (a.has("<id>")) {
-                one(b.id);
+                spelled(b.id);
                 continue;
             }
-            if (b.number) one(std::to_string(*b.number));
-            if (b.master) one("master");
-            if (b.preview) one("preview");
+            if (b.number) spelled(std::to_string(*b.number));
+            if (b.master) spelled("master");
+            if (b.preview) spelled("preview");
+        }
+    } else if (a.has("<out>")) {
+        const json* s = summary(why);
+        if (!s) return std::nullopt;
+        int outputs = 0;
+        if (const auto server = s->find("server"); server != s->end() && server->is_object())
+            outputs = std::clamp(integer(*server, "masterChannels", 0), 0, 1024);
+        for (int o = 1; o <= outputs; ++o) {
+            Target t;
+            t.label = "output " + std::to_string(o);
+            one(std::move(t), {{"<out>", std::to_string(o)}});
+        }
+    } else if (a.has("<key>")) {
+        for (const auto& setting : AddressMap::embedded().settings()) {
+            Target t;
+            t.label = "setting " + setting.key;
+            one(std::move(t), {{"<key>", setting.key}});
         }
     } else if (std::none_of(a.parts.begin(), a.parts.end(), [](const Part& p) { return p.placeholder; })) {
-        out.emplace_back(a.address, Target{});
+        subjects.emplace_back();
     } else {
         why = std::format("a pattern can't reach {} yet", a.address);
         return std::nullopt;
+    }
+
+    // Within a bus: the sends it has, and its EQ bands.
+    if (a.has("<dest>") || a.has("<band>")) {
+        const auto* list = buses(why);
+        if (!list) return std::nullopt;
+        std::vector<Target> within;
+        for (const auto& t : subjects) {
+            const BusInfo* b = bus(t.bus_id, why);
+            if (!b || !b->body) return std::nullopt;
+            if (a.has("<dest>")) {
+                const auto sends = b->body->find("sends");
+                if (sends == b->body->end() || !sends->is_array()) continue;
+                for (const auto& snd : *sends) {
+                    const std::string id = str(snd, "id");
+                    const auto dest = std::find_if(list->begin(), list->end(), [&](const BusInfo& d) { return d.id == id; });
+                    if (dest == list->end()) continue;
+                    std::vector<std::string> names;
+                    if (dest->number) names.push_back(std::to_string(*dest->number));
+                    if (dest->master) names.emplace_back("master");
+                    if (dest->preview) names.emplace_back("preview");
+                    for (const auto& n : names) {
+                        Target d = t;
+                        d.dest_id = id;
+                        d.label   = std::format("{} send to bus {}", t.label, n);
+                        d.bound.emplace_back("<dest>", n);
+                        within.push_back(std::move(d));
+                    }
+                }
+            } else {
+                std::size_t bands = 0;
+                if (const auto dsp = b->body->find("dsp"); dsp != b->body->end() && dsp->is_object())
+                    if (const auto eq = dsp->find("eq"); eq != dsp->end() && eq->is_array()) bands = eq->size();
+                for (std::size_t k = 1; k <= bands; ++k) {
+                    Target d = t;
+                    d.label = std::format("{} EQ band {}", t.label, k);
+                    d.bound.emplace_back("<band>", std::to_string(k));
+                    within.push_back(std::move(d));
+                }
+            }
+        }
+        subjects = std::move(within);
+    }
+
+    std::vector<std::pair<std::string, Target>> out;
+    out.reserve(subjects.size());
+    for (auto& t : subjects) {
+        t.address = substitute(a, t.bound);
+        std::string addr = t.address;
+        out.emplace_back(std::move(addr), std::move(t));
     }
     return out;
 }

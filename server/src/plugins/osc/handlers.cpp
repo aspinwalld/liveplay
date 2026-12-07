@@ -105,6 +105,178 @@ std::optional<std::string> cue_of(const Call& c, std::string& why) {
     return std::nullopt;
 }
 
+Value Value::of(liveplay::osc::Arg a) {
+    Value v;
+    v.arg = std::move(a);
+    return v;
+}
+
+Value Value::none(std::string why) {
+    Value v;
+    v.why    = std::move(why);
+    v.absent = true;
+    return v;
+}
+
+Value Value::fail(std::string why) {
+    Value v;
+    v.why = std::move(why);
+    return v;
+}
+
+Value real_value(double v) { return Value::of(liveplay::osc::Arg::real(static_cast<float>(v))); }
+
+Value int_value(long long v) {
+    // A value past an int32 is sent as the int64 OSC has for it.
+    if (v < std::numeric_limits<std::int32_t>::min() || v > std::numeric_limits<std::int32_t>::max())
+        return Value::of(liveplay::osc::Arg::int64(v));
+    return Value::of(liveplay::osc::Arg::integer(static_cast<std::int32_t>(v)));
+}
+
+Value bool_value(bool v) { return Value::of(liveplay::osc::Arg::integer(v ? 1 : 0)); }
+
+Value text_value(std::string v) { return Value::of(liveplay::osc::Arg::string(std::move(v))); }
+
+Value json_value(const nlohmann::json& v, std::string_view type) {
+    if (v.is_null()) return Value::of(liveplay::osc::Arg::nil());
+    if (v.is_boolean()) return bool_value(v.get<bool>());
+    if (v.is_number()) {
+        const double d = v.get<double>();
+        if (!std::isfinite(d)) return Value::of(liveplay::osc::Arg::nil());
+        if (type == "int" || (type == "any" && v.is_number_integer()))
+            return int_value(static_cast<long long>(std::clamp(std::trunc(d), -9.2e18, 9.2e18)));
+        if (type == "bool") return bool_value(d != 0);
+        return real_value(d);
+    }
+    if (v.is_string()) return text_value(v.get<std::string>());
+    return text_value(v.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+}
+
+std::optional<nlohmann::json> coerce(std::string_view type, const std::vector<std::string>& values, bool nullable,
+                                     const liveplay::osc::Arg& v, std::string& why) {
+    if (v.type == 'N') {
+        if (nullable || type == "any") return nlohmann::json(nullptr);
+        why = std::format("this takes {}; found N", type == "bool" ? "a boolean" : "a value");
+        return std::nullopt;
+    }
+    if (type == "float" || type == "int") {
+        const auto n = as_number(v);
+        if (!n) {
+            why = std::format("this takes {}; found {}", type == "int" ? "a whole number" : "a number", describe(v));
+            return std::nullopt;
+        }
+        if (type == "int") {
+            if (*n != std::floor(*n) || std::abs(*n) > 9.0e15) {
+                why = std::format("this takes a whole number; found {}", describe(v));
+                return std::nullopt;
+            }
+            return nlohmann::json(static_cast<long long>(*n));
+        }
+        return nlohmann::json(*n);
+    }
+    if (type == "bool") {
+        const auto b = as_bool(v);
+        if (!b) {
+            why = std::format("this takes 1 or 0 (T, F, on, off…); found {}", describe(v));
+            return std::nullopt;
+        }
+        return nlohmann::json(*b);
+    }
+    if (type == "string" || type == "enum") {
+        const auto t = as_text(v);
+        if (!t) {
+            why = std::format("this takes a string; found {}", describe(v));
+            return std::nullopt;
+        }
+        if (type == "enum" && std::find(values.begin(), values.end(), *t) == values.end()) {
+            std::string list;
+            for (const auto& e : values) list += (list.empty() ? "" : ", ") + e;
+            why = std::format("\"{}\" isn't one of {}", *t, list);
+            return std::nullopt;
+        }
+        // An empty string stands for none where the API has null.
+        if (nullable && t->empty()) return nlohmann::json(nullptr);
+        return nlohmann::json(*t);
+    }
+    if (type == "object") {
+        const auto t = as_text(v);
+        nlohmann::json j;
+        if (t) j = nlohmann::json::parse(*t, nullptr, false);
+        if (!t || j.is_discarded() || !j.is_object()) {
+            why = std::format("this takes a JSON object as a string; found {}", t ? "text that isn't one" : describe(v));
+            return std::nullopt;
+        }
+        return j;
+    }
+    // "any": what was sent, as JSON. The Writer makes it what it must be.
+    if (const auto n = as_number(v)) return nlohmann::json(*n);
+    if (v.type == 'T' || v.type == 'F') return nlohmann::json(v.type == 'T');
+    if (const auto t = as_text(v)) return nlohmann::json(*t);
+    why = std::format("this takes a number, a string or T/F; found {}", describe(v));
+    return std::nullopt;
+}
+
+std::optional<nlohmann::json> coerce(const Address& a, const liveplay::osc::Arg& v, std::string& why) {
+    std::vector<std::string> values;
+    if (const auto it = a.entry.find("values"); it != a.entry.end() && it->is_array())
+        for (const auto& e : *it)
+            if (e.is_string()) values.push_back(e.get<std::string>());
+    return coerce(a.entry.value("type", std::string{"any"}), values, false, v, why);
+}
+
+const std::string& answer_address(const Call& c) {
+    return c.target.address.empty() ? c.message.address : c.target.address;
+}
+
+std::string text_of(const nlohmann::json& j, const char* key) {
+    if (!j.is_object()) return {};
+    const auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string{};
+}
+
+Handler leaf(Reader read, Writer write) {
+    return [read = std::move(read), write = std::move(write)](const Call& c) -> Outcome {
+        const auto& args = c.message.args;
+        const std::string& at = answer_address(c);
+        if (args.size() > 1)
+            return Outcome::error(std::format("{} takes no argument (to read it) or one (to write it); it was sent {}",
+                                              at, args.size()));
+        // A write reads back the thing it wrote, even when the write renumbered
+        // it: /liveplay/bus/3/number 7 answers 7 on the address it was sent.
+        Target written = c.target;
+        if (args.size() == 1) {
+            if (!c.address.writable) return Outcome::error(at + " is read-only");
+            if (c.address.entry.value("continuous", false))
+                return Outcome::error(std::format("LivePlay's OSC interface doesn't write {} yet: continuous "
+                                                  "controls come with WP9 (read it with no argument)",
+                                                  at));
+            if (!write) return Outcome::error(at + " is read-only");
+            std::string why;
+            const auto v = coerce(c.address, args.front(), why);
+            if (!v) return Outcome::error(std::format("{}: {}", at, why));
+            if (written.bus_id.empty() && !written.value("<bus>").empty()) {
+                const auto id = c.show.bus_id(written.value("<bus>"), why);
+                if (!id) return Outcome::error(why);
+                written.bus_id = *id;
+            }
+            Outcome done = write(c, *v);
+            if (!done.good()) return done;
+            // What the write changed is read again, as LivePlay now has it.
+            c.show.forget();
+        }
+        const Call again{c.map, c.who, c.address, c.message, c.args, written, c.api, c.show};
+        Value v = read(again);
+        if (!v.arg) {
+            Outcome o = Outcome::error(v.why);
+            o.absent  = v.absent;
+            return o;
+        }
+        Outcome o;
+        o.answer = liveplay::osc::Message{at, {std::move(*v.arg)}};
+        return o;
+    };
+}
+
 HandlerTable handler_table() {
     HandlerTable t;
     add_transport_handlers(t);
@@ -114,6 +286,7 @@ HandlerTable handler_table() {
     add_bus_handlers(t);
     add_project_handlers(t);
     add_tunnel_handler(t);
+    add_query_handlers(t);
     add_later_handlers(t);
     return t;
 }

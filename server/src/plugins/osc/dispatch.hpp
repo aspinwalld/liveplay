@@ -8,7 +8,12 @@
 //     names one entry; a pattern (§3.3) is matched against the concrete
 //     addresses the show has right now (space.hpp), and may reach the targets
 //     of one kind of command (every cue's stop, every bus's mute), never a
-//     mix of commands, or commands and reads;
+//     mix of commands, or commands and reads; or the leaves it matches, to
+//     read every one, or one kind of leaf to write (every bus's mute). Meters
+//     only by a pattern that starts /liveplay/meter/ (§3.7), and never the
+//     session, the tunnel, the queries or what only LivePlay sends: those are
+//     named. A pattern reads at most kMaxPatternValues values over UDP and
+//     kMaxPatternValuesTcp over TCP;
 //   * given its arguments by the address's kind (args.hpp): a trigger's
 //     release is ignored, as a button's would be (D-22);
 //   * held to who may do what (docs/osc/OSC_DEV_GUIDE.md §3.9): with the
@@ -31,10 +36,12 @@
 #include "shared.hpp"
 
 #include "liveplay/osc/codec.hpp"
+#include "liveplay/osc/pattern.hpp"
 #include "liveplay/plugins/service.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -44,12 +51,17 @@
 
 namespace liveplay::plugins::osc {
 
+inline constexpr std::size_t kMaxPatternValues    = 256;
+inline constexpr std::size_t kMaxPatternValuesTcp = 4096;
+
 class Dispatcher {
 public:
     // Hands one OSC packet to the network layer for a client (Net::send).
     using Send = std::function<void(ClientId, std::string packet)>;
 
-    Dispatcher(ApiClient& api, Shared& shared, Send send);
+    // `state` is the state model the show is read from; null (tests), each
+    // message reads it through the API.
+    Dispatcher(ApiClient& api, Shared& shared, Send send, State* state = nullptr);
     ~Dispatcher();   // stop()
 
     Dispatcher(const Dispatcher&)            = delete;
@@ -71,12 +83,22 @@ public:
     static std::string check_handlers();
 
 private:
+    // One handler call: an address of the map, and a target of it.
+    struct Job {
+        const Address* address = nullptr;
+        Target         target;
+    };
+
     std::optional<Who> who(ClientId id) const;
 
     // Each returns what happened, for the debug log.
     void        handle(ClientId id, const liveplay::osc::Message& m);
     std::string literal(const Who& w, const liveplay::osc::Message& m);
     std::string pattern(const Who& w, const liveplay::osc::Message& m);
+    // A pattern's leaves: every one it matches read, or the one kind of leaf
+    // it matches written.
+    std::string leaves(const Who& w, const liveplay::osc::Message& m, const liveplay::osc::Pattern& pat,
+                       const std::vector<const Address*>& reads);
     // A trigger's or value address's arguments; nullopt, with the error
     // already sent, when they're wrong. A trigger's release comes back with
     // fire == false.
@@ -85,13 +107,17 @@ private:
     // The role and the login, for anything but the session: nullopt when the
     // client may go on, else what was answered.
     std::optional<std::string> may_not(const Who& w, const liveplay::osc::Message& m, bool writes);
-    // Runs the address's handler once per target, and answers.
+    // Runs each job's handler, in order, and answers.
+    std::string run(const Who& w, const liveplay::osc::Message& m, const std::vector<Job>& jobs, const Parsed& args,
+                    Show& show);
     std::string run(const Who& w, const liveplay::osc::Message& m, const Address& a, const Parsed& args,
                     const std::vector<Target>& targets, Show& show);
 
     std::string session(const Who& w, const liveplay::osc::Message& m, const Address& a);
     std::string ping(const Who& w, const liveplay::osc::Message& m);
     std::string version(const Who& w, const liveplay::osc::Message& m);
+    // The server's version, read once; nullopt, with why, when it can't be.
+    std::optional<std::string> version_text(std::string& why);
     std::string connect(const Who& w, const liveplay::osc::Message& m);
     std::string disconnect(const Who& w);
     std::string reply_port(const Who& w, const liveplay::osc::Message& m);
@@ -112,6 +138,7 @@ private:
     ApiClient&          api_;
     Shared&             shared_;
     Send                send_;
+    State*              state_;
     const AddressMap&   map_;
     const HandlerTable  handlers_;
     std::mutex          version_mutex_;

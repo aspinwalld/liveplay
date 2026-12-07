@@ -21,12 +21,19 @@
 //   handlers_cue.cpp        /liveplay/cue/<cue>/… (and the cue verbs of carts)
 //   handlers_cart.cpp       the cart wall: play, stop, bind, clear
 //   handlers_master.cpp     master and Preview
-//   handlers_bus.cpp        the bus toggles
-//   handlers_project.cpp    load, close, save
+//   handlers_bus.cpp        the bus toggles, and every bus leaf
+//   handlers_project.cpp    load, close, save; the project's leaves
+//   handlers_query.cpp      the structured reads (/liveplay/state, /cuelist…)
 //   tunnel.cpp              /liveplay/api
-//   handlers_later.cpp      what later work builds (reads, subscriptions,
-//                           meters), and what only LivePlay sends
+//   handlers_later.cpp      what later work builds (subscriptions, meters),
+//                           and what only LivePlay sends
 // The session's addresses (ping, connect…) are the dispatcher's own.
+//
+// A leaf (§3.2) is a Reader and, when it is writable, a Writer, joined by
+// leaf(): no argument reads it, one writes it (coerced to the leaf's type)
+// and reads it again, and either way the value goes back on the leaf's own
+// address (§3.4), whatever alwaysReply says. A continuous leaf (gains,
+// faders, pan, sends, DSP values: §3.8) is read here and written by WP9.
 // =============================================================================
 #include "address_map.hpp"
 #include "args.hpp"
@@ -39,6 +46,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
@@ -62,6 +70,8 @@ struct Who {
     std::string token;          // never logged
     std::string label;
     bool        always_reply = false;
+    std::string ip;             // as GET /api/whoami would show it: "127.0.0.1", "::1"
+    bool        local = false;  // a loopback address: this computer
 };
 
 // How one call of a handler ended.
@@ -75,6 +85,9 @@ struct Outcome {
     std::optional<liveplay::osc::Message> answer;
     // Nothing to send even after alwaysReply (/liveplay/disconnect).
     bool           quiet = false;
+    // An error that only says there is nothing here to read (an empty cart's
+    // volume): a pattern passes over it; a named address answers it.
+    bool           absent = false;
 
     static Outcome ok(nlohmann::json data = nullptr);
     static Outcome error(std::string message, int http = 0);
@@ -92,6 +105,8 @@ public:
         return api_.request(method, path, body, token_, timeout);
     }
     ApiResponse command(const nlohmann::json& message) { return api_.command(message, token_); }
+    // Whether LivePlay's login is on.
+    bool login() { return api_.auth_required(); }
 
 private:
     ApiClient&  api_;
@@ -137,6 +152,57 @@ bool path_safe(std::string_view uuid);
 // nullopt, with `why`, when there is none.
 std::optional<std::string> cue_of(const Call& c, std::string& why);
 
+// ---- Leaves -----------------------------------------------------------------
+
+// What a leaf holds right now: a value; or nothing to read here (`absent`,
+// with why); or why it couldn't be read.
+struct Value {
+    std::optional<liveplay::osc::Arg> arg;
+    std::string why;
+    bool        absent = false;
+
+    static Value of(liveplay::osc::Arg a);
+    static Value none(std::string why);   // absent
+    static Value fail(std::string why);
+};
+
+// What a leaf's type sends (D-08): a float, an int, a bool as an int 0/1,
+// text. nil (N) where the API has null.
+Value real_value(double v);
+Value int_value(long long v);
+Value bool_value(bool v);
+Value text_value(std::string v);
+// A JSON value as `type` ("float", "int", "bool", "string", "enum",
+// "object", "any") sends it: null is N, an object or array its JSON text.
+Value json_value(const nlohmann::json& v, std::string_view type);
+
+using Reader = std::function<Value(const Call&)>;
+// Writes the value, already coerced to the leaf's type: a number, a bool,
+// text, null or (type "object") an object. A Writer for type "any" coerces
+// c.message.args[0] itself.
+using Writer = std::function<Outcome(const Call&, const nlohmann::json& value)>;
+
+// A leaf's handler: no argument reads, one writes (and reads again), more is
+// an error; a read-only leaf refuses a value, and a continuous one says WP9
+// writes it.
+Handler leaf(Reader read, Writer write = nullptr);
+
+// One argument as `type` takes it (§3.2): f, d, i and h for a number (a
+// whole one for "int"); a bool as args.hpp reads one; text for "string" and
+// "enum" (one of `values`); JSON text of an object for "object"; N for null
+// when `nullable`. nullopt, with why.
+std::optional<nlohmann::json> coerce(std::string_view type, const std::vector<std::string>& values, bool nullable,
+                                     const liveplay::osc::Arg& v, std::string& why);
+// As the address's entry in osc.json says.
+std::optional<nlohmann::json> coerce(const Address& a, const liveplay::osc::Arg& v, std::string& why);
+
+// Where a leaf's value goes: the concrete address the target came from, or
+// the address as sent.
+const std::string& answer_address(const Call& c);
+
+// A string field of an object; "" when it isn't one.
+std::string text_of(const nlohmann::json& j, const char* key);
+
 // The tunnel's rules (§3.5): "" when `method path` may go through for a client
 // with `role`; otherwise why not, and no request is made. The path must name
 // a route of the API catalog that osc.json doesn't exclude (its excluded HTTP
@@ -154,7 +220,8 @@ void add_master_handlers(HandlerTable& t);   // master and Preview
 void add_bus_handlers(HandlerTable& t);
 void add_project_handlers(HandlerTable& t);
 void add_tunnel_handler(HandlerTable& t);
-void add_later_handlers(HandlerTable& t);    // reads, subscriptions, meters; LivePlay's own messages
+void add_query_handlers(HandlerTable& t);
+void add_later_handlers(HandlerTable& t);    // subscriptions, meters; LivePlay's own messages
 
 // Every handler but the ones the dispatcher answers itself
 // (Dispatcher::own_handlers(): the session's, and /liveplay/version).

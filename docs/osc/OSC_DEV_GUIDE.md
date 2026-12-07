@@ -68,16 +68,18 @@ server/src/plugins/
     args.cpp         the trigger rule, keyed parameters, coercion (§3.2)
     space.cpp        the show as one message sees it: cue numbers, carts, buses, a pattern's targets
     handlers.cpp     the handler table, checked against osc.json; the API's answers as outcomes; fades
-    handlers_*.cpp   one file per area: transport, cue, cart, bus, master (and Preview), project; later
-                     (what later WPs answer until then)
+    handlers_*.cpp   one file per area: transport, cue, cart, bus, master (and Preview), project, the queries
+                     (query); later (what later WPs answer until then)
     tunnel.cpp       /liveplay/api and its deny-list (§3.5)
-    state.cpp        state model: frames → leaf values, diffing, derived values (next, remaining)
+    state.cpp        state model: the session's frames, the show's document kept until one changes it, the
+                     sequencer's wait, /liveplay/notify/<op>
+    values.cpp       values as OSC gives them: cue numbers, trimmed length, time text, dB and fader travel
     subs.cpp         subscriptions, broadcast destinations, rate classes, coalescing, flush
     control.cpp      continuous-control coalescing and the live + settle writer (D-15)
 server/include/liveplay/net/api_client_local.hpp
 server/src/net/api_client_local.cpp     in-process ApiClient: loopback REST + virtual session
 
-server/tests/osc_*_test.cpp             CTest unit suites (codec, framing, pattern, clients, lanes, address, coerce, subs)
+server/tests/osc_*_test.cpp             CTest unit suites (codec, framing, pattern, clients, lanes, address, coerce, state, subs)
 server/tests/service_registry_test.cpp  CTest unit suite for the service-plugin registry
 server/tests/service_principal_test.cpp CTest unit suite for the in-memory service principal
 server/tests/server_config_test.cpp     CTest unit suite for liveplay.json's `osc` object
@@ -96,7 +98,7 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 
 | File | WP | Change |
 |---|---|---|
-| `server/CMakeLists.txt` | 1, 2, 3, 4, 5, 6 | New targets; embed `osc.json` (6); tests |
+| `server/CMakeLists.txt` | 1, 2, 3, 4, 5, 6, 7 | New targets; embed `osc.json` (6); tests |
 | `server/include/liveplay/events/osc.hpp`, `server/src/events/osc.cpp` | 1 | Become thin forwards to `liveplay/osc/codec.hpp`; event plugins must behave identically |
 | `server/src/main.cpp` | 2, 3, 4 | Start service plugins after `ControlServer::start()`, stop them before it stops (2); hand them the real `ApiClient` (3); their settings source, and the registry to the control server (4) |
 | `server/include/liveplay/net/control_server.hpp`, `server/src/net/control_server.cpp` | 3, 4, 4b | Virtual sessions; WS-command entry without a socket; `GET /api/osc/status`; `POST /api/buses/<id>/send` and bus `number` in the bus routes (4b) |
@@ -106,7 +108,7 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 | `client/app/components/MixerStrip.vue`, `BusMenu.vue`, `client/app/types/project.ts`, `client/locales/*.json`, `client/tests/mixer-regression-tests.js` | 4b | The number on the strip; Renumber in the strip menu |
 | `docs-site/scripts/check-api-reference.mjs` | 6 | A service plugin's `{"type", …}` is a WebSocket command it sends, not a frame the server emits; each must be a command the server takes |
 | `docs-site/public/api/reference.json` | 4, 4b, 5 | Catalog the new routes (`check-api-reference.mjs` requires it); the OSC plugin's `status` (5) |
-| `server/tests/e2e/server-config-e2e.js`, `server/tests/e2e/README.md` | 4, 5, 6 | The `osc` object (4); the real plugin in a release build (5); the README's rows for WP6's suites (6) |
+| `server/tests/e2e/server-config-e2e.js`, `server/tests/e2e/README.md` | 4, 5, 6, 7 | The `osc` object (4); the real plugin in a release build (5); the README's rows for WP6's suites (6) and what WP7 adds to them (7) |
 | `client/app/components/SettingsPane*.vue`, `client/locales/*.json`, `client/tests/settings-form-placement-tests.js` | 11 | Settings > OSC |
 | `.github/workflows/*.yml` | 12 | One job running the Node checks, added at the end of the OSC work (D-32); **ask the user first** |
 | `docs/README.md`, `docs-site/app/data/releases.ts` | 12 | Index entry, 2.7 notes |
@@ -412,6 +414,10 @@ optional `[…]` group at the end, or `any`. `single` is set on exactly the D-12
    D-12 verb or set on anything else.
 6. A file under `server/include/liveplay/osc/`, `server/src/osc/` or `server/src/plugins/osc/` includes
    `liveplay/core/`, `liveplay/audio/`, `liveplay/net/` or `crow` (§2).
+7. (WP7) `osc.json`'s `settings` table (the show settings `/liveplay/project/setting/<key>` reaches) and
+   `settingsExcluded` (with a reason each) don't together name every key of `settings_registry()` in
+   `project_state.cpp`, exactly once; a setting's type, values, range, `nullable` or `writable` disagrees with the
+   registry's kind (an enum's values and a number's clamp included); or an entry of the registry can't be read.
 
 `check-osc-map.test.mjs` is the teeth-check. It breaks the real inputs in memory one way at a time, including the
 three that matter most: a deleted catalog entry, a route added to the reference and a forbidden include. It
@@ -1186,6 +1192,95 @@ its own commit/PR).
 - **Accept:** every readable leaf returns the same value the REST API reports at that moment (parity e2e reads
   each one and compares with REST).
 - **Tests:** extend `osc-parity-e2e.js`; unit tests of the derived `current`/`next` rules against summaries.
+- **Status:** done 2026-12-06. What was built (the user's decisions, and the choices for review: D-38):
+  - `src/plugins/osc/`, new:
+    - `state`: the state model. The virtual session's frames are queued as they come (a meters frame only keeps
+      the newest) and applied by a thread, or by the next read, whichever comes first. It keeps the show's
+      document (the playlist with its groups, the header and its settings, the cart-only items), read again after
+      a frame that changes it, the session's `playback_snapshot`, more than 4096 frames waiting at once, or 5 s.
+      It also keeps the sequencer's wait (`advance_pending`), and makes `/liveplay/notify/<op>`,
+      `/liveplay/cuelist/changed` and `/liveplay/tabs/changed` for WP8 to send.
+    - `values`: cue numbers, the trimmed length, time text, dB and the fader's travel.
+    - `handlers_query`: the eight queries.
+  - Every leaf has its handler: `handlers_transport` (Show Mode, the locale, the selection, Up Next, the wait),
+    `_cue` (a cue's and a cart's leaves), `_master` (gain, fader, limiter, each output's trim, Preview),
+    `_project` (name, open, loading, version, progress, the show settings) and `_bus` (fields, sends, DSP). A leaf
+    with no argument reads; with one it writes, then reads again and answers on its own address whatever
+    `alwaysReply` says. Continuous leaves are read; a write to one is an error naming WP9. `handlers_later` keeps
+    only WP8's and WP10's.
+  - `space` reads the bus list from `GET /api/buses` (the summary's has no sends or DSP), and reaches every leaf's
+    targets for a pattern: each cart on the wall (an empty one too), each output, each show setting, a bus's sends
+    and EQ bands.
+  - `dispatch` runs a pattern over leaves: a read answers every address it matched, a write reaches each thing
+    once and needs one writable kind; 256 values over UDP, 4096 over TCP; a target with nothing to read is passed
+    over among several. Queries are never matched.
+  - `osc.json`: the `settings` table (17 show settings, each with its type) and `settingsExcluded` (5, with
+    reasons), checked against `settings_registry()` by `check-osc-map.mjs`'s new rule 7 (§5.2). The covers of the
+    leaves that read the summary, the items or the bus list name those routes. `output/type` and `output/target`
+    say how a new type is routed.
+
+  Where the build differs from this guide:
+  - §3.6 keeps a model fed by frames, with a debounced summary re-read and times from the meters frame. A read
+    here takes every value from REST at that moment instead (the document excepted, above), so it agrees with
+    REST by construction. Keeping values between messages, and pushing them, is WP8's.
+  - §3.6 re-reads the document on `project_changed`, `item_*`, `items_reordered` and `tabs_changed`. It is also
+    read again after `project_migrated`, `settings_patched`, the cart and cart-key ops, `event_connections_changed`,
+    a `playback_snapshot`, an overflow, and once it is 5 s old (a save that carries the desktop's document says
+    nothing).
+  - Writing a bus's `output/type` alone can't move it between kinds, because REST refuses `bus` or `output`
+    without a target and drops a target sent with `none`. A new type therefore goes to its own target (`bus`: the
+    master bus; `output`: the output the master bus plays to). A bus going to no output takes a type before a
+    target (D-38).
+  - Touched beyond this WP's list: `server/CMakeLists.txt` and `server/tests/e2e/README.md` (WP7 is now in their
+    §2 rows).
+
+  Test results:
+  - `osc_state_test` (122 checks, new: the value rules; `current` and `next` against summaries; the state model
+    fed frames, its document read again on each kind of change and on age, its queue overflowing, its thread;
+    every kind of leaf read and written through a fake API; the queries) and `osc_address_test` (116) pass under
+    MSVC `/W4`, every plugin file recompiled with no warning (the address test's one, C4456 from WP6, is gone).
+    CTest: 26 suites.
+  - `osc-parity-e2e.js` (400 checks, 264 of them new): every leaf but the meters (187 with their forms) read 533
+    times across every kind of target and compared with what REST reports at that moment, worked out from REST
+    alone; every discrete leaf written, each answering its value on its own address, which REST then holds; the
+    30 continuous leaves naming WP9 and the 44 read-only ones refusing a value; patterns over leaves; the eight
+    queries against their routes. `osc-commands-e2e.js` (85: a leaf read and a query where WP6 checked the WP7
+    error; the read role reading a leaf) passes, as do `osc-net-e2e.js` (103), `osc-apiclient-e2e.js` (56),
+    `service-plugins-e2e.js` (38), `server-config-e2e.js` (85 on the release build, 86 on the test-plugin
+    build) and `stability-e2e.js` (19, both builds). The Node checks pass: `check-osc-map.mjs` with rule 7, its
+    teeth (27, 7 of them new), and `check-api-reference.mjs`.
+  - 36 of 36 planted bugs caught, each by the check written for it: 29 by `osc_state_test` alone, 4 by the
+    parity e2e alone, 3 by both. The first run caught 33. The three it missed were gaps, now closed: nothing
+    checked that a reorder or a removal says the cuelist changed, that `armed` is 0 for a cue Up Next derived
+    itself, or that a stopped cue's length is its trimmed one (the unit test's stopped cue had no trim; the
+    parity e2e did catch it). Sources byte-identical after.
+  - On Linux (GCC 15.2, WSL), `osc_state_test` (122), `osc_address_test` (116), `osc_coerce_test` (40),
+    `osc_clients_test` (54), `osc_lanes_test` (13) and the service-registry suite (75) pass under ASan+UBSan and
+    under TSan, `osc_state_test`'s thread included. Every plugin file and both test files compile with the
+    server's warning flags and no warning: GCC found one MSVC didn't, a `Who` in the address test built without
+    the client's address, now given. The sanitizer builds show the warnings WP6 recorded (`<regex>` and
+    `-Wtsan`) and the two below, in files WP7 didn't touch.
+
+  Found on the way:
+  - `PATCH /api/buses/<id>` with `"output": {"target": null}` answers the JSON library's own message
+    (`type must be string, but is null`) rather than naming the field. The plugin sends no target instead. REST is
+    unchanged (not this work's to touch).
+  - A cue's `duration` field is set by the desktop once it has read the file; an item without it (a show built
+    through the API) has a length of 0 in `GET /api/cues` and in OSC until it plays, when the summary has the
+    file's. The parity suite's show now carries it, as a real one does.
+  - The parity suite's refusal checks ran into the 20-a-second error budget and are paced at 60 ms, as WP6's
+    tunnel probes are.
+  - GCC 15.2 at `-O1` or `-O2`, with or without a sanitizer, warns `-Wmaybe-uninitialized` four times in WP1's
+    `src/osc/codec.cpp` (lines 157 to 178): when an argument is cut short, `be32`/`be64` fail and the decoder
+    copies the unset `v` or `bits` into an argument it then discards with the message. Harmless as it runs, but
+    reading an indeterminate value is undefined; initialising the four locals to 0 would end it (left for a WP
+    that may touch the library). `src/logger.cpp:136` warns `-Wformat-truncation` (not OSC code).
+
+  Left for later WPs:
+  - WP8: sending `/liveplay/notify/<op>` and the changed messages (made now, sent nowhere); pushing a written
+    value to subscribers. WP9: the continuous leaves' writes. WP10: meters.
+  - Preview's mono toggle still reads, then sets the opposite (WP6).
+  - Not verified: macOS (Clang), and the e2e suites on Linux.
 
 ### WP8: Subscriptions and broadcast-all
 

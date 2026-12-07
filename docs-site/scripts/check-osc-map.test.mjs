@@ -87,6 +87,31 @@ const cases = [
   ['rule 5: an undeclared placeholder', () => {
     const x = fresh(); find(x.map, '/liveplay/panic').address = '/liveplay/panic/<level>'; return x;
   }, /Rule 5: address \/liveplay\/panic\/<level>: placeholder <level> is not declared/],
+
+  // Rule 7: the show settings, held to the server's settings_registry().
+  ['rule 7: a setting the server registers that osc.json leaves out', () => {
+    const x = fresh(); delete x.map.settings.stopAllFiresEvents; return x;
+  }, /Rule 7: show setting stopAllFiresEvents \(Bool\) is in settings_registry\(\) but neither/],
+  ['rule 7: a new setting in the registry', () => {
+    const x = fresh();
+    x.projectSource = x.projectSource.replace('{"autoSave",', '{"autoStop",                      {SettingKind::Bool}},\n        {"autoSave",');
+    return x;
+  }, /Rule 7: show setting autoStop \(Bool\) is in settings_registry\(\)/],
+  ['rule 7: a setting given the wrong type', () => {
+    const x = fresh(); x.map.settings.stopAllFadeMs.type = 'float'; return x;
+  }, /Rule 7: show setting stopAllFadeMs is Integer in settings_registry\(\), so its type is int/],
+  ['rule 7: an enum whose values drifted', () => {
+    const x = fresh(); x.map.settings.goContinuesFrom.values = ['earliest']; return x;
+  }, /Rule 7: show setting goContinuesFrom takes \["earliest","latest"\]/],
+  ['rule 7: a clamp that drifted', () => {
+    const x = fresh(); x.projectSource = x.projectSource.replace("{SettingKind::Integer, 0.0, 60'000.0}", "{SettingKind::Integer, 0.0, 30'000.0}"); return x;
+  }, /Rule 7: show setting stopAllFadeMs is clamped to 0\.\.30000/],
+  ['rule 7: a setting the server doesn\'t have', () => {
+    const x = fresh(); x.map.settings.madeUp = { type: 'bool' }; return x;
+  }, /Rule 7: osc.json names show setting madeUp, which settings_registry\(\) doesn't have/],
+  ['rule 7: the registry no longer readable', () => {
+    const x = fresh(); x.projectSource = x.projectSource.replace('settings_registry()', 'renamed_registry()'); return x;
+  }, /Rule 7: settings_registry\(\) was not found/],
 ];
 
 let failed = 0;

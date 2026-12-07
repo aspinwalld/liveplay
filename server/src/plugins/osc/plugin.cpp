@@ -28,17 +28,21 @@ namespace {
 using namespace liveplay::plugins::osc;
 using json = nlohmann::json;
 
-// OSC while it is on: the shared state, the lanes and the sockets.
+// OSC while it is on: the shared state, the state model (what LivePlay's
+// frames say), the lanes and the sockets.
 struct Runtime {
     Runtime(ApiClient& api, const Settings& s, Counters& counters)
-        : shared(s, counters),
-          dispatch(api, shared, [this](ClientId id, std::string packet) { net.send(id, std::move(packet)); }),
+        : shared(s, counters), state(api),
+          dispatch(
+              api, shared, [this](ClientId id, std::string packet) { net.send(id, std::move(packet)); }, &state),
           net(shared, [this](ClientId id, liveplay::osc::Message m) { dispatch.post(id, std::move(m)); }) {}
 
-    // The lanes first: a message being handled may still send its answer.
+    // The lanes first: a message being handled may still send its answer, or
+    // read the state model.
     ~Runtime() {
         dispatch.stop();
         net.stop();
+        state.stop();
     }
 
     json status() const {
@@ -70,6 +74,7 @@ struct Runtime {
     }
 
     Shared     shared;
+    State      state;
     Dispatcher dispatch;
     Net        net;
 };
@@ -166,6 +171,7 @@ private:
     void turn_on() {
         Logger::info("OSC: on, admitting {}.", allow_text(settings_.allow));
         runtime_ = std::make_unique<Runtime>(*api_, settings_, counters_);
+        runtime_->state.start();
         runtime_->net.start();
     }
 

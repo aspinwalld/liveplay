@@ -4,8 +4,17 @@
 // -----------------------------------------------------------------------------
 // Each is the REST route (or WebSocket command) its osc.json entry covers,
 // sent as the client. None names a target.
+//
+// Their leaves: Show Mode and the default locale as their routes report them;
+// the selection (GET /api/selection) and Up Next (the summary's, override or
+// derived) with the cue's on-screen number and name, "" when there is none;
+// and the sequencer's wait between cues, which only its advance_pending
+// frames tell (state.hpp): not pending until the first one after OSC starts.
 // =============================================================================
 #include "handlers.hpp"
+
+#include <algorithm>
+#include <chrono>
 
 namespace liveplay::plugins::osc {
 
@@ -26,6 +35,84 @@ Handler stop(const char* path, bool cut) {
         if (!body) return Outcome::error(why);
         return post(c, path, *body);
     };
+}
+
+// The on-screen number of a cue the show has; "" for a cart-only one or none.
+std::optional<std::string> number_of_uuid(const Call& c, const std::string& uuid, std::string& why) {
+    if (uuid.empty()) return std::string{};
+    const Document* doc = c.show.document(why);
+    if (!doc) return std::nullopt;
+    const CueInfo* cue = doc->find(uuid);
+    if (!cue || cue->index.empty()) return std::string{};
+    return c.show.number_of(cue->index, why);
+}
+
+std::string last_part(const Address& a) { return a.parts.empty() ? std::string{} : a.parts.back().text; }
+
+Value read_showmode(const Call& c) {
+    std::string why;
+    const json* r = c.show.get("/api/ui/showmode", "Show Mode", why);
+    if (!r) return Value::fail(why);
+    return bool_value(r->value("enabled", false));
+}
+
+Value read_locale(const Call& c) {
+    std::string why;
+    const json* r = c.show.get("/api/ui/locale", "the locale", why);
+    if (!r) return Value::fail(why);
+    return text_value(text_of(*r, "locale"));
+}
+
+Value read_selection(const Call& c) {
+    std::string why;
+    const json* r = c.show.get("/api/selection", "the selection", why);
+    if (!r) return Value::fail(why);
+    const std::string uuid = text_of(*r, "itemUuid");
+    const std::string leaf = last_part(c.address);
+    if (leaf == "id") return text_value(uuid);
+    if (leaf == "number") {
+        const auto n = number_of_uuid(c, uuid, why);
+        return n ? text_value(*n) : Value::fail(why);
+    }
+    if (uuid.empty()) return text_value("");
+    const Document* doc = c.show.document(why);
+    if (!doc) return Value::fail(why);
+    const CueInfo* cue = doc->find(uuid);
+    return text_value(cue ? cue->name : std::string{});
+}
+
+Value read_next(const Call& c) {
+    std::string why;
+    const json* s = c.show.summary(why);
+    if (!s) return Value::fail(why);
+    const auto it = s->find("next");
+    const json next = it != s->end() && it->is_object() ? *it : json::object();
+    const std::string leaf = last_part(c.address);
+    if (leaf == "id") return text_value(text_of(next, "itemUuid"));
+    if (leaf == "name") return text_value(text_of(next, "name"));
+    if (leaf == "source") return text_value(text_of(next, "source"));
+    // The summary's own index path, numbered as the operator reads it.
+    std::vector<int> index;
+    if (const auto i = next.find("index"); i != next.end() && i->is_array())
+        for (const auto& k : *i)
+            if (k.is_number_integer()) index.push_back(k.get<int>());
+    if (index.empty()) return text_value("");
+    const auto n = c.show.number_of(index, why);
+    return n ? text_value(*n) : Value::fail(why);
+}
+
+Value read_advance(const Call& c) {
+    const Advance a = c.show.advance().value_or(Advance{});
+    const std::string leaf = last_part(c.address);
+    if (leaf == "pending") return bool_value(a.pending);
+    if (leaf == "due") {
+        if (!a.pending) return real_value(0);
+        const auto left = std::chrono::duration<double>(a.due - StateClock::now()).count();
+        return real_value(std::max(0.0, left));
+    }
+    std::string why;
+    const auto n = number_of_uuid(c, a.pending ? a.from_uuid : std::string{}, why);
+    return n ? text_value(*n) : Value::fail(why);
 }
 
 // Moves the selection `delta` items, in this tab or (scope "show") across tabs.
@@ -62,6 +149,18 @@ void add_transport_handlers(HandlerTable& t) {
 
     // No "enabled": the route toggles.
     t["ui.showmode_toggle"] = [](const Call& c) { return post(c, "/api/ui/showmode", json::object()); };
+
+    t["ui.showmode"] = leaf(read_showmode, [](const Call& c, const json& v) {
+        return post(c, "/api/ui/showmode", json{{"enabled", v}});
+    });
+    // The installation's default, which the sessions without a choice of
+    // their own follow.
+    t["ui.locale"] = leaf(read_locale, [](const Call& c, const json& v) {
+        return post(c, "/api/ui/locale", json{{"locale", v}});
+    });
+    t["selection.read"] = leaf(read_selection);
+    t["next.read"]      = leaf(read_next);
+    t["advance.read"]   = leaf(read_advance);
 }
 
 } // namespace liveplay::plugins::osc

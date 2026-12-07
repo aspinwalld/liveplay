@@ -1,4 +1,4 @@
-// OSC parity (OSC WP6), walking docs-site/public/api/osc.json in a real server:
+// OSC parity (OSC WP6, WP7), walking docs-site/public/api/osc.json in a real server:
 //   * every command address (each trigger and value address, in each of its
 //     forms: /liveplay/cue/2/… and /liveplay/cue_id/<uuid>/…, the three cart
 //     forms, a bus by number and by id) is sent over OSC, and the request its
@@ -9,7 +9,15 @@
 //     stay reachable through it) is sent through /liveplay/api and straight
 //     to REST: the same status, and the same body where the answer is data;
 //   * every route osc.json excludes is refused by the tunnel without a
-//     request.
+//     request;
+//   * (WP7) every leaf, in every form and at every kind of target (a cue by
+//     number, uuid and the selected/next/current words, a bound and an empty
+//     cart, a bus by number, role and id, a send, an EQ band, each output,
+//     each show setting), reads what REST reports at that moment, worked out
+//     here from REST alone; every discrete leaf is written and answers its
+//     value, which REST then holds; a continuous leaf says WP9 writes it and
+//     a read-only one refuses a value; patterns read and write as §3.7 says;
+//     and the queries answer what their routes do.
 // An address or route the map gains without a recipe here fails the suite.
 //
 // usage: node osc-parity-e2e.js <port> <serverExe>
@@ -55,8 +63,10 @@ function expanded() {
   const crashBefore = H.crashLogs([dataDir, path.dirname(H.EXE)]);
   let pid = 0;
 
+  // `duration` as the desktop stores it once it has read the file: a stopped
+  // cue's length comes from it.
   const cue = (uuid, name) => ({
-    uuid, type: 'audio', displayName: name, mediaServerPath: wav,
+    uuid, type: 'audio', displayName: name, mediaServerPath: wav, duration: 30,
     endBehavior: { action: 'nothing' }, duckingBehavior: { mode: 'no-ducking' },
   });
   const DOC = {
@@ -120,7 +130,7 @@ function expanded() {
     const pv = (await rest('/api/preview')).body || {};
     const cues = (await rest('/api/cues')).body;
     return {
-      open: s.hasOpenProject,
+      open: s.project?.hasOpenProject,
       items: (await rest('/api/project/items?offset=0&limit=1')).body?.total ?? null,
       // How far in, to the nearest 3 s: a seek shows, a few ms between runs doesn't.
       playing: (s.playing || []).map(p => `${p.itemUuid}:${p.transport}:${Math.floor((p.elapsedSec || 0) / 3)}`).sort(),
@@ -289,7 +299,432 @@ function expanded() {
     }
     await reset(true);
 
-    // ---- 2. Every tunnel route ----------------------------------------------------------------------
+    // ---- 2. Every leaf: read as REST reports it, the discrete ones written; the queries ----------
+    // A state with something in every leaf: cue 1 playing, cue 3 paused and
+    // selected, cue 2 armed (trimmed, quieter, coloured) and on cart 1.1 while
+    // cart 1.2 is empty, cue 2 in Preview, the Parity bus sending to an Aux
+    // bus before its fader, with one EQ band.
+    const lt = await H.tcp();
+    const busList = async () => { const b = (await rest('/api/buses')).body; return Array.isArray(b) ? b : b?.buses || []; };
+    let aux = (await busList()).find(b => b.name === 'Parity Aux');
+    if (!aux) {
+      const made = await post('/api/buses', { name: 'Parity Aux' });
+      aux = (await rest(`/api/buses/${encodeURIComponent(made.body?.id || '')}`)).body;
+    }
+    r = await rest(`/api/buses/${bus.id}`, { method: 'PATCH', body: {
+      sends: [{ id: aux.id, levelDb: -6, tap: 'pre' }],
+      dsp: { eq: [{ on: true, type: 'bell', freq: 1000, gain: 3, q: 1 }] } } });
+    ok(`the Parity bus sends to an Aux bus (number ${aux.number}) and has an EQ band`, r.status === 200 && aux.number != null,
+       short(r.body));
+    await rest('/api/project/items/cue-2', { method: 'PATCH', body: { volume: 0.5, color: '#336699', inPoint: 2, outPoint: 12 } });
+    await play('cue-1');
+    await play('cue-3');
+    await post('/api/project/items/cue-3/pause');
+    await post('/api/selection', { itemUuid: 'cue-3' });
+    await wsCommand({ type: 'set_next_item', item_uuid: 'cue-2' });
+    await post('/api/preview', { itemUuid: 'cue-2' });
+    await sleep(400);
+    const s0 = await H.summary();
+    ok('...cue 1 plays, cue 3 is paused, cue 2 is armed and in Preview',
+       s0.playing?.some(p => p.itemUuid === 'cue-1' && p.transport === 'playing') &&
+       s0.playing?.some(p => p.itemUuid === 'cue-3' && p.transport === 'paused') && s0.next?.itemUuid === 'cue-2' &&
+       s0.preview?.active === true, short({ playing: s0.playing, next: s0.next, preview: s0.preview }));
+
+    // REST, read the way the leaf is: each route once per leaf.
+    const dB = (lin) => (lin <= 0.0001 ? -120 : 20 * Math.log10(lin));
+    const fader = (db) => Math.min(1, Math.max(0, (db + 60) / 72));
+    const trimmed = (it) => { const d = it.duration || 0, i = it.inPoint || 0, o = it.outPoint || 0; return Math.max(0, (o > i ? o : d) - i); };
+    const fromClock = (txt) => {
+      const neg = txt.startsWith('-'), parts = txt.replace('-', '').split(':').map(Number);
+      return parts.reduce((a, x) => a * 60 + x, 0) * (neg ? -1 : 1);
+    };
+    const canon = (v) => Array.isArray(v) ? v.map(canon)
+      : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v;
+    const restNow = () => {
+      const memo = {};
+      const get = (p) => (memo[p] ??= rest(p).then(x => x.body));
+      const items = async () => {
+        if (memo.items) return memo.items;
+        const start = (await get('/api/project/header'))?.settings?.indexDisplayStart ?? 0;
+        const byUuid = new Map();
+        const walk = (list, at) => list.forEach((it, k) => {
+          const index = [...at, k];
+          byUuid.set(it.uuid, { ...it, number: index.map(n => n + start).join('.') });
+          if (it.type === 'group') walk(it.children || [], index);
+        });
+        walk((await get('/api/project/items?offset=0&limit=1000'))?.items || [], []);
+        for (const it of (await get('/api/project/header'))?.cartOnlyItems || []) if (!byUuid.has(it.uuid)) byUuid.set(it.uuid, { ...it, number: '' });
+        return (memo.items = { byUuid, start });
+      };
+      return { get, items, summary: () => get('/api/state/summary') };
+    };
+    const currentOf = (s) => {
+      const on = (s.playing || []).filter(p => p.itemUuid).sort((a, b) => (b.triggerSeq || 0) - (a.triggerSeq || 0));
+      return (on.find(p => p.transport === 'playing' || p.transport === 'fading_in') || on.find(p => p.transport === 'paused'))?.itemUuid || '';
+    };
+    const busOf = (list, spelled) => list.find(b => spelled === 'master' ? b.master : spelled === 'preview' ? b.preview :
+                                                    b.id === spelled || String(b.number) === String(spelled));
+    const V = (type, value, tol) => ({ type, value, tol });
+    const valueOf = (type, v) => {
+      if (v === null || v === undefined) return V('N');
+      if (type === 'bool' || typeof v === 'boolean') return V('i', v ? 1 : 0);
+      if (type === 'int') return V('i', Math.trunc(v));
+      if (type === 'float') return V('f', v, 0.001);
+      if (typeof v === 'object') return V('json', v);
+      return V('s', String(v));
+    };
+    const ABSENT = { type: 'absent' };
+    // The cue a cue or cart target names, by REST.
+    const cueOf = async (t, R0) => {
+      const s = await R0.summary(), { byUuid } = await R0.items();
+      let uuid = '', cart = null;
+      if (t.slot !== undefined) {
+        cart = (s.cart || []).find(c => c.slot === t.slot) || null;
+        uuid = cart && cart.type !== 'tab' ? cart.itemUuid : '';
+      } else if (t.uuid) uuid = t.uuid;
+      else if (t.cue === 'selected') uuid = s.selection?.itemUuid || '';
+      else if (t.cue === 'next') uuid = s.next?.itemUuid || '';
+      else if (t.cue === 'current') uuid = currentOf(s);
+      else uuid = [...byUuid.values()].find(i => i.number === t.cue)?.uuid || '';
+      return { s, uuid, cart, it: uuid ? byUuid.get(uuid) : null };
+    };
+
+    // What REST says a leaf is: `t` the target, `leaf` the address past it.
+    const want = async (x, t, leaf, R0) => {
+      const h = x.handler;
+      if (h.startsWith('cue.')) {
+        const { s, uuid, cart, it } = await cueOf(t, R0);
+        const isCart = t.slot !== undefined;
+        const p = uuid ? (s.playing || []).find(q => q.itemUuid === uuid) : null;
+        const transport = cart?.type === 'tab' ? (cart.playing ? 'playing' : 'stopped') : (p?.transport || 'stopped');
+        const times = it && (p ? { e: p.elapsedSec, r: p.remainingSec, d: p.durationSec } : { e: 0, r: trimmed(it), d: trimmed(it) });
+        const live = p?.transport === 'playing';   // its times move between the two reads
+        switch (leaf) {
+          case 'name': return V('s', isCart ? (cart?.name ?? '') : (it?.displayName ?? ''));
+          case 'color': return V('s', isCart ? (cart?.color ?? '') : (it?.color ?? ''));
+          case 'volume': return it ? V('f', dB(it.volume ?? 1), 0.01) : ABSENT;
+          case 'transport': return V('s', transport);
+          case 'playing': return V('i', ['playing', 'fading_in', 'fading_out'].includes(transport) ? 1 : 0);
+          case 'paused': return V('i', transport === 'paused' ? 1 : 0);
+          case 'armed': return V('i', uuid && s.next?.source === 'override' && s.next?.itemUuid === uuid ? 1 : 0);
+          case 'selected': return V('i', uuid && (await R0.get('/api/selection'))?.itemUuid === uuid ? 1 : 0);
+          case 'number': return V('s', it?.number ?? '');
+          case 'id': return V('s', isCart ? (cart?.itemUuid ?? '') : uuid);
+          case 'type': return V('s', isCart ? (cart?.type ?? '') : (it?.type ?? ''));
+          case 'duration': return times ? V('f', times.d, 0.01) : ABSENT;
+          case 'elapsed': return times ? V('f', times.e, live ? 0.5 : 0.01) : ABSENT;
+          case 'remaining': return times ? V('f', times.r, live ? 0.5 : 0.01) : ABSENT;
+          case 'progress': return times ? V('f', times.d > 0 ? Math.min(1, times.e / times.d) : 0, live ? 0.05 : 0.001) : ABSENT;
+          case 'elapsed/text': return times ? V('clock', times.e, live ? 0.5 : 0.1) : ABSENT;
+          case 'remaining/text': return times ? V('clock', -times.r, live ? 0.5 : 0.1) : ABSENT;
+        }
+        return { type: 'unknown cue leaf ' + leaf };
+      }
+      if (h.startsWith('bus.')) {
+        const list = await R0.get('/api/buses');
+        let at = busOf(list, t.bus);
+        // A field the bus doesn't have, a send it doesn't make or a band past
+        // its last: an error, not a value.
+        for (const part of x.field.split('.')) {
+          const name = part.replace('[]', '');
+          if (!at || typeof at !== 'object' || !(name in at)) return ABSENT;
+          at = at[name];
+          if (part === 'sends[]') at = (at || []).find(sd => sd.id === busOf(list, t.dest)?.id);
+          else if (part === 'eq[]') at = (at || [])[t.band - 1];
+          if (at === undefined) return ABSENT;
+        }
+        if (h === 'bus.fader' || h === 'bus.send_fader') return V('f', fader(at), 0.001);
+        return valueOf(x.type, at);
+      }
+      switch (h) {
+        case 'system.version': return V('s', (await R0.summary()).server?.version);
+        case 'ui.showmode': return V('i', (await R0.get('/api/ui/showmode')).enabled ? 1 : 0);
+        case 'ui.locale': return V('s', (await R0.get('/api/ui/locale')).locale);
+        case 'master.gain': return V('f', (await R0.get('/api/master/gain')).db, 0.001);
+        case 'master.fader': return V('f', fader((await R0.get('/api/master/gain')).db), 0.001);
+        case 'master.limiter': return V('i', (await R0.get('/api/master/limiter')).enabled ? 1 : 0);
+        case 'master.trim': return V('f', (await R0.get(`/api/master/channels/${t.out - 1}/gain`)).db, 0.001);
+        case 'preview.mono': return V('i', (await R0.get('/api/buses')).find(b => b.preview)?.monoCheck ? 1 : 0);
+        case 'advance.read': return leaf === 'pending' ? V('i', 0) : leaf === 'from' ? V('s', '') : V('f', 0);
+        case 'project.progress': {
+          const pr = await R0.get('/api/project/progress');
+          return V('f', pr.total > 0 ? pr.loaded / pr.total : (pr.loading ? 0 : 1), 0.001);
+        }
+        case 'project.setting': return valueOf(MAP.settings[t.key].type, (await R0.get('/api/project/header')).settings?.[t.key] ?? null);
+      }
+      const { byUuid, start } = await R0.items();
+      const numberOf = (u) => (u && byUuid.get(u)?.number) || '';
+      if (h === 'project.read') {
+        const s = await R0.summary();
+        if (leaf === 'version') return V('s', (await R0.get('/api/project/header')).version ?? '');
+        if (leaf === 'name') return V('s', s.project?.name ?? '');
+        return V('i', (leaf === 'open' ? s.project?.hasOpenProject : s.project?.audioLoading) ? 1 : 0);
+      }
+      if (h === 'preview.read') {
+        const pv = await R0.get('/api/preview');
+        return leaf === 'active' ? V('i', pv.active ? 1 : 0) : leaf === 'id' ? V('s', pv.itemUuid) : V('s', numberOf(pv.itemUuid));
+      }
+      if (h === 'selection.read') {
+        const u = (await R0.get('/api/selection')).itemUuid || '';
+        return leaf === 'id' ? V('s', u) : leaf === 'number' ? V('s', numberOf(u)) : V('s', (u && byUuid.get(u)?.displayName) || '');
+      }
+      if (h === 'next.read') {
+        const n = (await R0.summary()).next || {};
+        if (leaf === 'number') return V('s', n.index ? n.index.map(k => k + start).join('.') : '');
+        return V('s', (leaf === 'id' ? n.itemUuid : n[leaf]) ?? '');
+      }
+      return { type: 'unknown handler ' + h };
+    };
+    // '' when what OSC answered is what REST says; otherwise how it differs.
+    const same = (m, w) => {
+      if (!m) return 'no answer';
+      if (w.type === 'absent') return m.address.startsWith('/liveplay/reply/') && reply(m).status === 'error' ? '' : `answered ${short(m.args)}`;
+      if (m.address.startsWith('/liveplay/reply/')) return `error: ${reply(m).data?.message}`;
+      const a = m.args[0] || {};
+      const v = typeof a.value === 'bigint' ? Number(a.value) : a.value;
+      switch (w.type) {
+        case 'f': return a.type === 'f' && Math.abs(v - w.value) <= Math.max(w.tol ?? 0.001, Math.abs(w.value) * 1e-5) ? '' : `${a.type}:${v} not ${w.value}`;
+        case 'i': return a.type === 'i' && v === w.value ? '' : `${a.type}:${v} not i:${w.value}`;
+        case 's': return a.type === 's' && v === w.value ? '' : `${a.type}:${JSON.stringify(v)} not ${JSON.stringify(w.value)}`;
+        case 'N': return a.type === 'N' ? '' : `${a.type}:${v} not N`;
+        case 'json': { let p; try { p = JSON.parse(v); } catch { /* not JSON */ }
+                       return a.type === 's' && JSON.stringify(canon(p)) === JSON.stringify(canon(w.value)) ? '' : `${a.type}:${v} not ${JSON.stringify(w.value)}`; }
+        case 'clock': return a.type === 's' && /^-?(\d+:)?\d\d:\d\d(\.\d)?$/.test(v) && Math.abs(fromClock(v) - w.value) <= w.tol
+          ? '' : `${a.type}:${v} not about ${w.value}`;
+      }
+      return w.type;
+    };
+
+    // The targets each form is read at, and what they are.
+    const PREFIX = {
+      '/liveplay/cue/<cue>': () => ['1', '2', '3', 'selected', 'next', 'current'].map(c => ({ at: `/liveplay/cue/${c}`, cue: c })),
+      '/liveplay/cue_id/<uuid>': () => ['cue-1', 'cue-2', 'cue-3'].map(u => ({ at: `/liveplay/cue_id/${u}`, uuid: u })),
+      '/liveplay/cart/<p.c>': () => [{ at: '/liveplay/cart/1.1', slot: 0 }, { at: '/liveplay/cart/1.2', slot: 1 }],
+      '/liveplay/cart/page/<p>/<c>': () => [{ at: '/liveplay/cart/page/1/1', slot: 0 }, { at: '/liveplay/cart/page/1/2', slot: 1 }],
+      '/liveplay/cart/slot/<slot>': () => [{ at: '/liveplay/cart/slot/0', slot: 0 }, { at: '/liveplay/cart/slot/1', slot: 1 }],
+      '/liveplay/bus/<bus>': () => [bus.number, aux.number, 'master', 'preview'].filter(b => b != null)
+        .map(b => ({ at: `/liveplay/bus/${b}`, bus: String(b) })),
+      '/liveplay/bus_id/<id>': () => [bus.id, aux.id].map(id => ({ at: `/liveplay/bus_id/${id}`, bus: id })),
+      '/liveplay/master/channel/<out>': () => [1, 2].map(o => ({ at: `/liveplay/master/channel/${o}`, out: o })),
+      '/liveplay/project/setting/<key>': () => Object.keys(MAP.settings).map(k => ({ at: `/liveplay/project/setting/${k}`, key: k })),
+    };
+    const forms = (x) => {
+      const p = Object.keys(PREFIX).find(k => x.address === k || x.address.startsWith(k + '/'));
+      if (!p) return [{ address: x.address, t: {}, leaf: x.address.split('/').pop() }];
+      const leaf = x.address.slice(p.length + 1);
+      return PREFIX[p]().map(t => ({
+        address: t.at + (leaf ? '/' + leaf.replace('<dest>', String(aux.number)).replace('<band>', '1') : ''),
+        t: { ...t, dest: String(aux.number), band: 1 }, leaf,
+      }));
+    };
+
+    const leaves = expanded().filter(x => x.kind === 'leaf' && x.class !== 'meter');
+    let reads = 0;
+    for (const x of leaves) {
+      const fails = [];
+      for (const f of forms(x)) {
+        const got = await lt.ask(f.address);
+        const w = await want(x, f.t, f.leaf, restNow());
+        const why = same(got, w) || (got && w.type !== 'absent' && got.address !== f.address ? `answered on ${got.address}` : '');
+        if (why) fails.push(`${f.address}: ${why}`);
+        reads++;
+      }
+      ok(`${x.address} reads what REST reports`, fails.length === 0, fails.slice(0, 4).join('; '));
+    }
+    ok(`every leaf but the meters was read, in every form (${leaves.length} leaves, ${reads} reads)`, reads > 400);
+
+    // ---- The discrete leaves, written ----
+    const restItem = async (u) => (await restNow().items()).byUuid.get(u);
+    const restBus = async (id) => (await busList()).find(b => b.id === id);
+    const header = async () => (await rest('/api/project/header')).body;
+    const localeAtStart = (await rest('/api/ui/locale')).body?.locale;
+    const masterBus = (await busList()).find(b => b.master);
+    const masterId = masterBus.id, masterOut = masterBus.output?.target;
+    const nextBand = ((await restBus(bus.id)).dsp?.eq?.length ?? 0) + 1;
+    const parityId = bus.id, parityNumber = bus.number, freeNumber = 900 + (Date.now() % 90);
+    const WRITES = [
+      ['/liveplay/cue/2/name', S('Renamed'), V('s', 'Renamed'), async () => (await restItem('cue-2')).displayName === 'Renamed'],
+      ['/liveplay/cue_id/cue-2/color', S('#112233'), V('s', '#112233'), async () => (await restItem('cue-2')).color === '#112233'],
+      ['/liveplay/cue/2/volume', F(-6), V('f', -6, 0.01), async () => Math.abs(dB((await restItem('cue-2')).volume) + 6) < 0.01],
+      ['/liveplay/cart/1.1/name', S('On the wall'), V('s', 'On the wall'), async () => (await restItem('cue-2')).displayName === 'On the wall'],
+      ['/liveplay/cart/page/1/1/color', S('#445566'), V('s', '#445566'), async () => (await restItem('cue-2')).color === '#445566'],
+      ['/liveplay/cart/slot/0/volume', F(-3), V('f', -3, 0.01), async () => Math.abs(dB((await restItem('cue-2')).volume) + 3) < 0.01],
+      ['/liveplay/showmode', S('on'), V('i', 1), async () => (await rest('/api/ui/showmode')).body.enabled === true],
+      ['/liveplay/locale', S('de'), V('s', 'de'), async () => (await rest('/api/ui/locale')).body.locale === 'de'],
+      ['/liveplay/master/limiter', I(limiterAtStart ? 0 : 1), V('i', limiterAtStart ? 0 : 1),
+        async () => (await rest('/api/master/limiter')).body.enabled === !limiterAtStart],
+      ['/liveplay/master/channel/1/trim', F(-2.5), V('f', -2.5), async () => (await rest('/api/master/channels/0/gain')).body.db === -2.5],
+      ['/liveplay/preview/mono', I(1), V('i', 1), async () => (await busList()).find(b => b.preview)?.monoCheck === true],
+      [`/liveplay/bus_id/${parityId}/number`, I(freeNumber), V('i', freeNumber), async () => (await restBus(parityId)).number === freeNumber],
+      // Renumbered, a bus answers on the address it was written at.
+      [`/liveplay/bus/${freeNumber}/number`, F(parityNumber), V('i', parityNumber), async () => (await restBus(parityId)).number === parityNumber],
+      [`/liveplay/bus/${parityNumber}/name`, S('Parity renamed'), V('s', 'Parity renamed'), async () => (await restBus(parityId)).name === 'Parity renamed'],
+      [`/liveplay/bus/${parityNumber}/name`, S('Parity'), V('s', 'Parity'), async () => (await restBus(parityId)).name === 'Parity'],
+      [`/liveplay/bus/${parityNumber}/color`, S('#778899'), V('s', '#778899'), async () => (await restBus(parityId)).color === '#778899'],
+      [`/liveplay/bus/${parityNumber}/mute`, I(1), V('i', 1), async () => (await restBus(parityId)).mute === true],
+      [`/liveplay/bus/${parityNumber}/pfl`, I(1), V('i', 1), async () => (await restBus(parityId)).pfl === true],
+      [`/liveplay/bus/${parityNumber}/output/type`, S('none'), V('s', 'none'), async () => (await restBus(parityId)).output?.type === 'none'],
+      // A new type goes to its own target: the output the master plays to, the master bus.
+      [`/liveplay/bus/${parityNumber}/output/type`, S('output'), V('s', 'output'),
+        async () => { const o = (await restBus(parityId)).output; return o?.type === 'output' && o?.target === masterOut; }],
+      [`/liveplay/bus/${parityNumber}/output/type`, S('bus'), V('s', 'bus'),
+        async () => { const o = (await restBus(parityId)).output; return o?.type === 'bus' && o?.target === masterId; }],
+      [`/liveplay/bus/${parityNumber}/output/target`, S(aux.id), V('s', aux.id), async () => (await restBus(parityId)).output?.target === aux.id],
+      [`/liveplay/bus/${parityNumber}/output/target`, S(masterId), V('s', masterId), async () => (await restBus(parityId)).output?.target === masterId],
+      [`/liveplay/bus/${parityNumber}/send/${aux.number}/tap`, S('post'), V('s', 'post'), async () => (await restBus(parityId)).sends?.[0]?.tap === 'post'],
+      [`/liveplay/bus/${parityNumber}/dsp/eq/enabled`, I(0), V('i', 0), async () => (await restBus(parityId)).dsp?.eqEnabled === false],
+      [`/liveplay/bus/${parityNumber}/dsp/eq/1/type`, S('notch'), V('s', 'notch'), async () => (await restBus(parityId)).dsp?.eq?.[0]?.type === 'notch'],
+      // The band after the last adds one.
+      [`/liveplay/bus/${parityNumber}/dsp/eq/${nextBand}/on`, I(1), V('i', 1),
+        async () => { const eq = (await restBus(parityId)).dsp?.eq || []; return eq.length === nextBand && eq[nextBand - 1]?.on === true; }],
+      [`/liveplay/bus/${parityNumber}/dsp/dynamics/enabled`, I(1), V('i', 1), async () => (await restBus(parityId)).dsp?.dynEnabled === true],
+      [`/liveplay/bus/${parityNumber}/dsp/gate/on`, I(1), V('i', 1), async () => (await restBus(parityId)).dsp?.gate?.on === true],
+      [`/liveplay/bus/${parityNumber}/dsp/comp/on`, I(1), V('i', 1), async () => (await restBus(parityId)).dsp?.comp?.on === true],
+    ];
+    // Every show setting, written as its type; it answers what the show's
+    // header then holds. The display start goes to 2 here and back to 1 below.
+    for (const [key, spec] of Object.entries(MAP.settings)) {
+      if (spec.writable === false) continue;
+      const cur = (await header()).settings?.[key];
+      let arg, stored;
+      if (spec.type === 'bool') { arg = I(cur ? 0 : 1); stored = (v) => v === !cur; }
+      else if (spec.type === 'enum') { const n = spec.values.find(v => v !== cur); arg = S(n); stored = (v) => v === n; }
+      else if (spec.type === 'int') { const n = key === 'indexDisplayStart' ? 2 : spec.min + 1; arg = I(n); stored = (v) => v === n; }
+      else if (spec.type === 'string') { arg = S(''); stored = (v) => v == null || v === ''; }
+      else { arg = S(JSON.stringify({ attackMs: 5, releaseMs: 300, rmsWindowMs: 300 })); stored = (v) => !!v && typeof v === 'object'; }
+      WRITES.push([`/liveplay/project/setting/${key}`, arg,
+                   async () => valueOf(spec.type, (await header()).settings?.[key] ?? null),
+                   async () => stored((await header()).settings?.[key])]);
+    }
+    // A write in any of a leaf's forms counts for it.
+    const spells = (template, addr) => new RegExp('^' + template.replace(/[.]/g, '\\.').replace(/<[^>]+>/g, '[^/]+') + '$').test(addr);
+    const missed = leaves.filter(x => x.form === null && x.writable && !x.continuous &&
+      !leaves.some(y => (y.canonical || y.address) === x.address && WRITES.some(([addr]) => spells(y.address, addr))))
+      .map(x => x.address);
+    ok('every discrete leaf has a write here', missed.length === 0, missed.join(', '));
+    for (const [address, arg, wanted, stored] of WRITES) {
+      const got = await lt.ask(address, [arg]);
+      const kept = await stored();
+      const w = typeof wanted === 'function' ? await wanted() : wanted;
+      const why = same(got, w) || (got && got.address !== address ? `answered on ${got.address}` : '');
+      ok(`${address} ${short(arg.value)}: written, answered with its value, and REST has it`, !why && kept, `${why} rest ${kept}`);
+    }
+    // The show counts from 2 now: a cue's number reads it (the document is
+    // read again after settings_patched), and the start goes back to 1.
+    await lt.ask(`/liveplay/bus/${parityNumber}/output/type`, [S('none')]);
+    const toNowhere = reply(await lt.ask(`/liveplay/bus/${parityNumber}/output/target`, [S(masterId)]) || { args: [] });
+    ok('a bus that goes to no output takes a type before a target', toNowhere.status === 'error' &&
+       /output\/type/.test(toNowhere.data?.message) && (await restBus(parityId)).output?.type === 'none', short(toNowhere));
+    await lt.ask(`/liveplay/bus/${parityNumber}/output/type`, [S('bus')]);
+    let m7 = await lt.ask('/liveplay/cue_id/cue-1/number');
+    ok('a cue\'s number follows the display start written over OSC', m7?.args[0]?.value === '2', short(m7?.args));
+    m7 = await lt.ask('/liveplay/project/setting/indexDisplayStart', [I(1)]);
+    ok('...and back to 1', m7?.args[0]?.value === 1 && (await header()).settings?.indexDisplayStart === 1, short(m7?.args));
+    // What isn't written here.
+    const continuous = leaves.filter(x => x.continuous && x.form === null);
+    const wp9 = [];
+    for (const x of continuous) {
+      const f = forms(x)[0];
+      await sleep(60);   // refusals are held to 20 a second a client
+      const got = await lt.ask(f.address, [F(0.5)]);
+      if (reply(got || { args: [] }).status !== 'error' || !/WP9/.test(reply(got).data?.message)) wp9.push(`${f.address}: ${short(got?.args)}`);
+    }
+    ok(`a continuous leaf answers that WP9 writes it (${continuous.length})`, wp9.length === 0, wp9.join('; '));
+    const readOnly = leaves.filter(x => !x.writable && x.form === null);
+    const ro = [];
+    for (const x of readOnly) {
+      const f = forms(x)[0];
+      await sleep(60);
+      const got = await lt.ask(f.address, [S('x')]);
+      if (reply(got || { args: [] }).status !== 'error' || !/read-only/.test(reply(got).data?.message)) ro.push(`${f.address}: ${short(got?.args)}`);
+    }
+    ok(`a read-only leaf refuses a value (${readOnly.length})`, ro.length === 0, ro.join('; '));
+    let j = reply(await lt.ask('/liveplay/project/setting/outputTargetLevels', [S('{}')]));
+    ok('...a setting LivePlay works out too', j.status === 'error' && /read-only/.test(j.data?.message), short(j));
+
+    // ---- Patterns ----
+    const all = async (c, address, args = [], ms = 600) => { c.drain(); c.send(address, args); return c.collect(ms); };
+    let got = await all(lt, '/liveplay/cue/*/name');
+    const R1 = restNow(), expectNames = [];
+    for (const f of PREFIX['/liveplay/cue/<cue>']()) {
+      const { uuid, it } = await cueOf(f, R1);
+      if (uuid) expectNames.push(`${f.at}/name=${it?.displayName ?? ''}`);
+    }
+    const names = got.map(g => `${g.address}=${g.args[0]?.value}`);
+    ok('a pattern reads every cue\'s name, the shortcut words too, each on its own address',
+       JSON.stringify(names.sort()) === JSON.stringify(expectNames.sort()), `${names.join(', ')} / ${expectNames.join(', ')}`);
+    const tabs0 = (await rest('/api/project/tabs')).body || {};
+    const carts = (tabs0.cartPages?.length ? tabs0.cartPages : [{}]).reduce((n, p) => n + (p.size ?? tabs0.limits?.defaultCartsPerPage ?? 16), 0);
+    got = await all(lt, '/liveplay/cart/*/name');
+    ok(`...every cart on the wall, an empty one too (${carts})`, got.length === carts && got.every(g => /^\/liveplay\/cart\/\d+\.\d+\/name$/.test(g.address)),
+       `${got.length}: ${short(got.map(g => g.address))}`);
+    got = await all(lt, '/liveplay/bus/*/send/*/tap');
+    ok('...a bus\'s sends', got.length >= 1 && got.every(g => g.args[0]?.value === 'post'), short(got.map(g => `${g.address}=${g.args[0]?.value}`)));
+    got = await all(lt, '/liveplay/{showmode,locale,version}');
+    ok('...and the leaves without a target', got.length === 3, short(got.map(g => g.address)));
+    got = await all(lt, '/liveplay/bus/*/mute', [I(0)]);
+    const muted = (await busList()).filter(b => b.mute).map(b => b.name);
+    ok('a pattern writes one kind of leaf on every bus, each bus once, and answers each',
+       muted.length === 0 && got.length >= 4 && got.length === new Set(got.map(g => g.address)).size && got.every(g => g.args[0]?.value === 0),
+       `${muted.join(', ')} still muted; ${short(got.map(g => `${g.address}=${g.args[0]?.value}`))}`);
+    j = reply(await lt.ask('/liveplay/cue/2/{name,color}', [S('x')]));
+    ok('...but never two kinds at once', j.status === 'error' && /more than one kind of value/.test(j.data?.message), short(j));
+    j = reply(await lt.ask('/liveplay/cue/*/transport', [S('x')]));
+    ok('...nor a read-only one', j.status === 'error' && /read-only/.test(j.data?.message), short(j));
+    j = reply(await lt.ask('/liveplay/meter/bus/*/peak'));
+    ok('meters only by a pattern that names them, and not yet (WP10)', j.status === 'error' && /WP10/.test(j.data?.message), short(j));
+    const wide = '/liveplay/{cue,cart}/*/{name,color,id,type,transport,playing,paused,elapsed,remaining,progress,duration,volume}';
+    got = await all(lt, wide, [], 1500);
+    const u = await H.udp();
+    j = reply(await u.ask(wide));
+    ok(`a pattern reads at most 256 values over UDP; over TCP it is answered (${got.length} values)`,
+       got.length > 150 && got.every(g => !g.address.startsWith('/liveplay/reply/')) &&
+       j.status === 'error' && /more than 256 values/.test(j.data?.message), short(j));
+    got = await all(lt, '/liveplay/cart/*/volume');
+    ok('an empty cart\'s volume is passed over by a pattern…', got.length === 1 && got[0].address === '/liveplay/cart/1.1/volume',
+       short(got.map(g => g.address)));
+    j = reply(await lt.ask('/liveplay/cart/1.2/volume'));
+    ok('…and named, says why', j.status === 'error' && /cart 1\.2 is empty/.test(j.data?.message), short(j));
+
+    // ---- The queries, against REST ----
+    await post('/api/transport/stop_all', { fade_ms: 0 });
+    await rest('/api/preview', { method: 'DELETE' });
+    await sleep(300);
+    const query = async (c, address) => { const x = await c.ask(address); return { m: x, j: x ? reply(x) : {} }; };
+    for (const [address, route] of [['/liveplay/state', '/api/state/summary'], ['/liveplay/buses', '/api/buses'],
+                                    ['/liveplay/cart/pages', '/api/cart/pages'], ['/liveplay/tabs', '/api/project/tabs'],
+                                    ['/liveplay/health', '/api/health']]) {
+      const { m: qm, j: qj } = await query(lt, address);
+      const direct = (await rest(route)).body;
+      ok(`${address} answers what ${route} does`, qm?.address === '/liveplay/reply/' + address.slice('/liveplay/'.length) &&
+         qj.status === 'ok' && JSON.stringify(canon(qj.data)) === JSON.stringify(canon(direct)), short(qj, 160));
+    }
+    let q = await query(lt, '/liveplay/engine/stats');
+    const stats = (await rest('/api/engine/stats')).body;
+    ok('/liveplay/engine/stats answers what /api/engine/stats does (its keys: the numbers move)',
+       q.j.status === 'ok' && JSON.stringify(Object.keys(q.j.data || {}).sort()) === JSON.stringify(Object.keys(stats).sort()), short(q.j));
+    q = await query(lt, '/liveplay/cuelist');
+    const flat = [...(await restNow().items()).byUuid.values()].filter(i => i.number !== '')
+      .map(i => ({ number: i.number, id: i.uuid, name: i.displayName ?? '', type: i.type ?? '', color: i.color ?? '', duration: trimmed(i) }));
+    ok('/liveplay/cuelist is the playlist, flattened', q.j.status === 'ok' && JSON.stringify(canon(q.j.data)) === JSON.stringify(canon(flat)),
+       `${short(q.j.data)} / ${short(flat)}`);
+    q = await query(lt, '/liveplay/whoami');
+    const who = (await rest('/api/whoami')).body;
+    ok('/liveplay/whoami is this client: REST\'s keys for it, and its session', q.j.status === 'ok' &&
+       q.j.data?.clientIp === who.clientIp && q.j.data?.isLocal === who.isLocal && q.j.data?.transport === 'tcp' &&
+       q.j.data?.role === 'control' && q.j.data?.connected === false && q.j.data?.login === false, short(q.j));
+    q = await query(u, '/liveplay/whoami');
+    ok('...and over UDP, says so', q.j.data?.transport === 'udp', short(q.j));
+    j = reply(await lt.ask('/liveplay/state', [I(1)]));
+    ok('a query takes no arguments', j.status === 'error' && /takes no arguments/.test(j.data?.message), short(j));
+
+    // Leave the show as the tunnel's section expects it.
+    await post('/api/ui/locale', { locale: localeAtStart || 'en' });
+    await post('/api/master/channels/0/gain', { db: 0 });
+    await rest(`/api/buses/${bus.id}`, { method: 'PATCH', body: { sends: [], output: { type: 'bus', target: masterId } } });
+    await reset(true);
+
+    // ---- 3. Every tunnel route ----------------------------------------------------------------------
     const t = await H.tcp();
     const tunnel = async (method, p, body) => {
       const args = [S(method), S(p)];
@@ -384,7 +819,7 @@ function expanded() {
            `tunnel ${viaTunnel.status} ${sameBody ? '' : short(viaTunnel.body, 100)}, REST ${direct.status} ${sameBody ? '' : short(direct.body, 100)}`);
     }
 
-    // ---- 3. Every excluded route, refused ---------------------------------------------------------
+    // ---- 4. Every excluded route, refused ---------------------------------------------------------
     const excluded = Object.entries(MAP.catalog)
       .filter(([k, v]) => v.status === 'excluded' && /^(GET|POST|PUT|PATCH|DELETE) \/api\//.test(k)).map(([k]) => k);
     const through = [];

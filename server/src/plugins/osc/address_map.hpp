@@ -58,6 +58,16 @@ struct Address {
     bool has(std::string_view placeholder) const;
 };
 
+// A show setting /liveplay/project/setting/<key> reaches: osc.json's settings
+// table, which check-osc-map.mjs holds to the server's settings_registry().
+struct Setting {
+    std::string              key;
+    std::string              type;       // bool enum int string object
+    std::vector<std::string> values;     // enum
+    bool                     nullable = false;
+    bool                     writable = true;
+};
+
 // An HTTP key of the catalog, "GET /api/buses/<string>", for the tunnel.
 struct Route {
     std::string key;
@@ -98,6 +108,9 @@ public:
 
     const std::vector<Address>& addresses() const { return addresses_; }
     const std::vector<Route>&   routes() const { return routes_; }
+    // The show settings, by key.
+    const std::vector<Setting>& settings() const { return settings_; }
+    const Setting*              setting(std::string_view key) const;
     // Every handler the map names, sorted, each once.
     std::vector<std::string> handlers() const;
 
@@ -113,6 +126,7 @@ private:
     std::vector<Placeholder> placeholders_;
     std::vector<Address>     addresses_;
     std::vector<Route>       routes_;
+    std::vector<Setting>     settings_;
 };
 
 // An address split at '/', without its leading one. False for one that doesn't

@@ -255,7 +255,38 @@ AddressMap AddressMap::parse(std::string_view text) {
         r.acts   = acting.count(key) > 0;
         m.routes_.push_back(std::move(r));
     }
+
+    // The show settings a client may read and write by key.
+    if (const auto st = j.find("settings"); st != j.end()) {
+        if (!st->is_object()) bad("settings is not an object");
+        for (const auto& [key, v] : st->items()) {
+            const std::string where = "setting " + key;
+            if (!v.is_object()) bad(where + " is not an object");
+            Setting x;
+            x.key  = key;
+            x.type = text_of(v, "type", where, true);
+            if (x.type != "bool" && x.type != "enum" && x.type != "int" && x.type != "string" && x.type != "object")
+                bad(where + " has type \"" + x.type + "\", which this build doesn't know");
+            if (const auto vals = v.find("values"); vals != v.end()) {
+                if (!vals->is_array()) bad(where + "'s values is not a list");
+                for (const auto& e : *vals) {
+                    if (!e.is_string()) bad(where + " has a value that is not a string");
+                    x.values.push_back(e.get<std::string>());
+                }
+            }
+            if (x.type == "enum" && x.values.empty()) bad(where + " is an enum without values");
+            x.nullable = v.value("nullable", false);
+            x.writable = v.value("writable", true);
+            m.settings_.push_back(std::move(x));
+        }
+    }
     return m;
+}
+
+const Setting* AddressMap::setting(std::string_view key) const {
+    for (const auto& s : settings_)
+        if (s.key == key) return &s;
+    return nullptr;
 }
 
 const AddressMap& AddressMap::embedded() {

@@ -42,12 +42,13 @@ std::optional<std::string> bare_cart(std::string_view a) {
     return std::string{part};
 }
 
-// What makes two of a pattern's targets one: the same cart, cue or bus,
-// reached by two spellings (cue 3 and cue selected).
+// What makes two of a pattern's targets one: the same cart, cue or bus (or
+// a bus's send or EQ band), reached by two spellings (cue 3 and cue
+// selected; bus 1 and bus master).
 std::string identity(const std::string& address, const Target& t) {
     if (t.slot) return "slot " + std::to_string(*t.slot);
     if (!t.item_uuid.empty()) return "cue " + t.item_uuid;
-    if (!t.bus_id.empty()) return "bus " + t.bus_id;
+    if (!t.bus_id.empty()) return std::format("bus {} send {} band {}", t.bus_id, t.dest_id, t.value("<band>"));
     return "address " + address;
 }
 
@@ -70,9 +71,9 @@ std::string Dispatcher::check_handlers() {
     return handler_disagreement(AddressMap::embedded(), handler_table(), own_handlers());
 }
 
-Dispatcher::Dispatcher(ApiClient& api, Shared& shared, Send send)
-    : api_(api), shared_(shared), send_(std::move(send)), map_(AddressMap::embedded()), handlers_(handler_table()),
-      lanes_(4, 1024) {}
+Dispatcher::Dispatcher(ApiClient& api, Shared& shared, Send send, State* state)
+    : api_(api), shared_(shared), send_(std::move(send)), state_(state), map_(AddressMap::embedded()),
+      handlers_(handler_table()), lanes_(4, 1024) {}
 
 Dispatcher::~Dispatcher() { stop(); }
 
@@ -86,7 +87,8 @@ std::optional<Who> Dispatcher::who(ClientId id) const {
     std::lock_guard lk{shared_.mutex};
     const Client* c = shared_.clients.find(id);
     if (!c) return std::nullopt;
-    return Who{c->id, c->transport, c->role, c->token, c->label(), c->always_reply};
+    return Who{c->id, c->transport, c->role, c->token, c->label(), c->always_reply, c->ip.to_string(),
+               c->ip.is_loopback()};
 }
 
 void Dispatcher::handle(ClientId id, const Message& m) {
@@ -109,7 +111,7 @@ std::string Dispatcher::literal(const Who& w, const Message& m) {
     const Address& a = *match->address;
     if (a.kind == Kind::session) return session(w, m, a);
     if (a.handler == "system.version") return version(w, m);
-    Show show{api_};
+    Show show{api_, state_};
     // What only LivePlay sends: no session needed to be told so.
     if (a.kind == Kind::out) return run(w, m, a, Parsed{}, {literal_target(*match)}, show);
     Parsed args;
@@ -120,8 +122,9 @@ std::string Dispatcher::literal(const Who& w, const Message& m) {
         if (!parsed->fire) return "a release: ignored";
         args = std::move(*parsed);
     }
-    // The tunnel holds the read role to GETs itself; a leaf with a value writes.
-    const bool writes = is_command(a.kind) || (a.kind == Kind::leaf && !m.args.empty());
+    // The tunnel holds the read role to GETs itself; a value for a leaf that
+    // takes one writes (a read-only leaf says it is one).
+    const bool writes = is_command(a.kind) || (a.kind == Kind::leaf && a.writable && !m.args.empty());
     if (auto answered = may_not(w, m, writes)) return *answered;
     return run(w, m, a, args, {literal_target(*match)}, show);
 }
@@ -130,10 +133,14 @@ std::string Dispatcher::pattern(const Who& w, const Message& m) {
     std::string why;
     const auto pat = liveplay::osc::Pattern::compile(m.address, &why);
     if (!pat) return refuse(w, m.address, "error", "that pattern can't match anything: " + why);
-    // The session, the tunnel and what LivePlay sends are named, never matched.
+    // The session, the tunnel, the queries and what LivePlay sends are named,
+    // never matched; meters only when the pattern starts in them (§3.7).
+    const bool meters = m.address.starts_with("/liveplay/meter/");
     std::vector<const Address*> commands, reads;
     for (const auto& a : map_.addresses()) {
-        if (a.kind == Kind::session || a.kind == Kind::tunnel || a.kind == Kind::out) continue;
+        if (a.kind == Kind::session || a.kind == Kind::tunnel || a.kind == Kind::out || a.kind == Kind::query)
+            continue;
+        if (a.kind == Kind::leaf && a.entry.value("class", std::string{}) == "meter" && !meters) continue;
         if (AddressMap::could_match(m.address, a)) (is_command(a.kind) ? commands : reads).push_back(&a);
     }
     if (commands.empty() && reads.empty())
@@ -142,12 +149,7 @@ std::string Dispatcher::pattern(const Who& w, const Message& m) {
         return refuse(w, m.address, "error",
                       std::format("{} matches commands and values to read ({}): a pattern may reach one command",
                                   m.address, some_addresses(commands)));
-    if (commands.empty()) {
-        if (auto answered = may_not(w, m, !m.args.empty())) return *answered;
-        return refuse(w, m.address, "error",
-                      "LivePlay's OSC interface doesn't read or write leaves yet, by pattern or by name: leaves "
-                      "come with its state model (WP7)");
-    }
+    if (commands.empty()) return leaves(w, m, *pat, reads);
     // One command, for however many targets: never "every cue's stop and
     // every cart's play" from a pattern that was too wide.
     if (commands.size() > 1)
@@ -161,7 +163,7 @@ std::string Dispatcher::pattern(const Who& w, const Message& m) {
     if (!args->fire) return "a release: ignored";
     if (auto answered = may_not(w, m, true)) return *answered;
 
-    Show show{api_};
+    Show show{api_, state_};
     const auto forms = show.concrete(a, why);
     if (!forms) return refuse(w, m.address, "error", why);
     std::vector<Target> targets;
@@ -175,6 +177,53 @@ std::string Dispatcher::pattern(const Who& w, const Message& m) {
                       std::format("{} matches {} targets, and {} takes one: name it", m.address, targets.size(),
                                   a.verb()));
     return run(w, m, a, *args, targets, show);
+}
+
+std::string Dispatcher::leaves(const Who& w, const Message& m, const liveplay::osc::Pattern& pat,
+                               const std::vector<const Address*>& reads) {
+    if (std::any_of(reads.begin(), reads.end(),
+                    [](const Address* a) { return a->entry.value("class", std::string{}) == "meter"; }))
+        return refuse(w, m.address, "error", "LivePlay's OSC interface doesn't send meters yet (WP10)");
+    const bool writes = !m.args.empty();
+    if (writes) {
+        // One kind of leaf, for however many targets: never every cue's name
+        // and colour from one value.
+        if (reads.size() > 1)
+            return refuse(w, m.address, "error",
+                          std::format("{} matches more than one kind of value ({}): a pattern may write one",
+                                      m.address, some_addresses(reads)));
+        if (!reads.front()->writable)
+            return refuse(w, m.address, "error", reads.front()->address + " is read-only");
+    }
+    if (auto answered = may_not(w, m, writes)) return *answered;
+
+    Show show{api_, state_};
+    const std::size_t cap = w.transport == Transport::tcp ? kMaxPatternValuesTcp : kMaxPatternValues;
+    std::vector<Job> jobs;
+    std::set<std::string> seen;
+    for (const Address* a : reads) {
+        std::string why;
+        // /liveplay/version is the dispatcher's own: it has one form.
+        const auto forms = a->handler == "system.version"
+                               ? std::optional{std::vector<std::pair<std::string, Target>>{{a->address, Target{}}}}
+                               : show.concrete(*a, why);
+        if (!forms) return refuse(w, m.address, "error", why);
+        for (const auto& [address, t] : *forms) {
+            if (!pat.matches(address)) continue;
+            // A read answers every address; a write reaches each thing once
+            // (cue 3 and cue selected may be one cue).
+            if (writes && !seen.insert(identity(address, t)).second) continue;
+            Job job{a, t};
+            job.target.address = address;
+            jobs.push_back(std::move(job));
+        }
+        if (jobs.size() > cap)
+            return refuse(w, m.address, "error",
+                          std::format("{} matches more than {} values{}: narrow it, or subscribe (WP8)", m.address,
+                                      cap, w.transport == Transport::udp ? " (the most one UDP message reads)" : ""));
+    }
+    if (jobs.empty()) return refuse(w, m.address, "error", m.address + " matches nothing in this show");
+    return run(w, m, jobs, Parsed{}, show);
 }
 
 std::optional<Parsed> Dispatcher::arguments(const Who& w, const Message& m, const Address& a, std::string& outcome) {
@@ -195,27 +244,59 @@ std::optional<std::string> Dispatcher::may_not(const Who& w, const Message& m, b
 
 std::string Dispatcher::run(const Who& w, const Message& m, const Address& a, const Parsed& args,
                             const std::vector<Target>& targets, Show& show) {
-    const auto h = handlers_.find(a.handler);
-    // The plugin doesn't start without every handler (check_handlers()).
-    if (h == handlers_.end()) return refuse(w, m.address, "error", "LivePlay has no handler for " + a.handler);
+    std::vector<Job> jobs;
+    jobs.reserve(targets.size());
+    for (const auto& t : targets) jobs.push_back({&a, t});
+    return run(w, m, jobs, args, show);
+}
+
+std::string Dispatcher::run(const Who& w, const Message& m, const std::vector<Job>& all, const Parsed& args,
+                            Show& show) {
     // As the client: its own API token when the login is on (§3.9).
     ClientApi api{api_, api_.auth_required() ? w.token : std::string{}};
     std::vector<Outcome> outs;
-    outs.reserve(targets.size());
-    for (const auto& t : targets) {
-        const Call call{map_, w, a, m, args, t, api, show};
-        try {
-            outs.push_back(h->second(call));
-        } catch (const std::exception& e) {
-            Logger::error("OSC: {} failed for {}: {}", a.handler, w.label, e.what());
-            outs.push_back(Outcome::error(std::format("LivePlay's OSC interface failed: {}", e.what())));
+    std::vector<Target>  targets;
+    outs.reserve(all.size());
+    targets.reserve(all.size());
+    for (const auto& job : all) {
+        const Address& a = *job.address;
+        Outcome o;
+        if (a.handler == "system.version") {
+            std::string why;
+            const auto v = version_text(why);
+            if (v) o.answer = Message{job.target.address.empty() ? m.address : job.target.address, {Arg::string(*v)}};
+            else o = Outcome::error(why);
+        } else if (const auto h = handlers_.find(a.handler); h == handlers_.end()) {
+            // The plugin doesn't start without every handler (check_handlers()).
+            o = Outcome::error("LivePlay has no handler for " + a.handler);
+        } else {
+            const Call call{map_, w, a, m, args, job.target, api, show};
+            try {
+                o = h->second(call);
+            } catch (const std::exception& e) {
+                Logger::error("OSC: {} failed for {}: {}", a.handler, w.label, e.what());
+                o = Outcome::error(std::format("LivePlay's OSC interface failed: {}", e.what()));
+            }
         }
+        // Several targets: one with nothing to read (an empty cart's volume)
+        // is passed over. Named alone, it is the answer.
+        if (all.size() > 1 && o.absent) continue;
+        outs.push_back(std::move(o));
+        targets.push_back(job.target);
     }
+    if (outs.empty())
+        return refuse(w, m.address, "error", std::format("{} matches nothing with a value to read", m.address));
 
     std::string done;
-    // An answer (the tunnel's) is sent whatever alwaysReply says.
-    for (const auto& o : outs)
-        if (o.answer) done += (done.empty() ? "" : "; ") + reply(w, m.address, *o.answer);
+    // An answer (a leaf's value, a query's or the tunnel's) is sent whatever
+    // alwaysReply says. The log names the first few.
+    std::size_t answered = 0;
+    for (const auto& o : outs) {
+        if (!o.answer) continue;
+        std::string sent = reply(w, m.address, *o.answer);
+        if (++answered <= 3) done += (done.empty() ? "" : "; ") + sent;
+    }
+    if (answered > 3) done += std::format("; and {} more", answered - 3);
     std::vector<std::size_t> failed;
     for (std::size_t k = 0; k < outs.size(); ++k)
         if (!outs[k].good()) failed.push_back(k);
@@ -251,7 +332,7 @@ std::string Dispatcher::session(const Who& w, const Message& m, const Address& a
     if (a.handler == "session.reply_port") return reply_port(w, m);
     if (a.handler == "session.always_reply") return always_reply(w, m);
     // Subscriptions (WP8): the table's.
-    Show show{api_};
+    Show show{api_, state_};
     return run(w, m, a, Parsed{}, {Target{}}, show);
 }
 
@@ -262,26 +343,32 @@ std::string Dispatcher::ping(const Who& w, const Message& m) {
 std::string Dispatcher::version(const Who& w, const Message& m) {
     if (!m.args.empty()) return refuse(w, m.address, "error", "/liveplay/version is read-only");
     if (auto why = login_refuses(w)) return refuse(w, m.address, "denied", *why);
-    std::string v;
+    std::string why;
+    const auto v = version_text(why);
+    if (!v) return refuse(w, m.address, "error", why);
+    return reply(w, m.address, Message{"/liveplay/version", {Arg::string(*v)}});
+}
+
+std::optional<std::string> Dispatcher::version_text(std::string& why) {
     {
         std::lock_guard lk{version_mutex_};
-        v = version_;
+        if (!version_.empty()) return version_;
     }
-    if (v.empty()) {
-        const ApiResponse r = api_.request("GET", "/api/state/summary");
-        if (r.status != 200)
-            return refuse(w, m.address, "error",
-                          r.status ? std::format("LivePlay answered {} when asked its version", r.status)
-                                   : "LivePlay did not answer: " + r.error);
-        const auto server = r.body.is_object() ? r.body.find("server") : r.body.end();
-        if (server == r.body.end() || !server->is_object() || !server->contains("version") ||
-            !(*server)["version"].is_string())
-            return refuse(w, m.address, "error", "LivePlay's state summary has no server version");
-        v = (*server)["version"].get<std::string>();
-        std::lock_guard lk{version_mutex_};
-        version_ = v;
+    const ApiResponse r = api_.request("GET", "/api/state/summary");
+    if (r.status != 200) {
+        why = r.status ? std::format("LivePlay answered {} when asked its version", r.status)
+                       : "LivePlay did not answer: " + r.error;
+        return std::nullopt;
     }
-    return reply(w, m.address, Message{"/liveplay/version", {Arg::string(v)}});
+    const auto server = r.body.is_object() ? r.body.find("server") : r.body.end();
+    if (server == r.body.end() || !server->is_object() || !server->contains("version") ||
+        !(*server)["version"].is_string()) {
+        why = "LivePlay's state summary has no server version";
+        return std::nullopt;
+    }
+    std::lock_guard lk{version_mutex_};
+    version_ = (*server)["version"].get<std::string>();
+    return version_;
 }
 
 std::string Dispatcher::connect(const Who& w, const Message& m) {

@@ -115,7 +115,36 @@ function overlaps(a, b, placeholders) {
 }
 
 /** Runs every §5.2 rule. Returns { errors: string[], summary: string[] }. Never throws on bad input. */
-export function checkOscMap({ reference, map, controlSource, isolatedSources = [] }) {
+/**
+ * The show settings the server's settings_registry() (project_state.cpp) knows: key → { kind, min, max, allowed }.
+ * Read from lines of the form `{"key", {SettingKind::Kind, min, max, {"a", "b"}}}`. `problems` names what can't be read.
+ */
+export function settingsRegistry(projectSource) {
+  const problems = [];
+  const text = stripComments(projectSource ?? '');
+  const start = text.indexOf('settings_registry()');
+  const open = start < 0 ? -1 : text.indexOf('kRegistry', start);
+  const end = open < 0 ? -1 : text.indexOf('};', open);
+  if (open < 0 || end < 0) return { registry: null, problems: ['Rule 7: settings_registry() was not found in project_state.cpp'] };
+  const body = text.slice(open, end);
+  const registry = {};
+  const entry = /\{\s*"([A-Za-z][A-Za-z0-9_]*)"\s*,\s*\{\s*SettingKind::([A-Za-z]+)\s*(?:,\s*([-0-9.']+)\s*,\s*([-0-9.']+)\s*(?:,\s*\{([^}]*)\})?)?\s*\}\s*\}/g;
+  for (const m of body.matchAll(entry)) {
+    const num = x => (x === undefined ? undefined : Number(x.replace(/'/g, '')));
+    const allowed = m[5] === undefined ? undefined : [...m[5].matchAll(/"([^"]*)"/g)].map(x => x[1]);
+    registry[m[1]] = { kind: m[2], min: num(m[3]), max: num(m[4]), allowed };
+  }
+  // Every key followed by a kind, so an entry of a shape `entry` doesn't read is named rather than skipped.
+  const listed = [...body.matchAll(/\{\s*"([A-Za-z][A-Za-z0-9_]*)"\s*,\s*\{\s*SettingKind::/g)].map(m => m[1]);
+  for (const k of listed) if (!registry[k]) problems.push(`Rule 7: settings_registry() entry ${k} could not be read`);
+  if (!Object.keys(registry).length) problems.push('Rule 7: settings_registry() lists no settings this check can read');
+  return { registry, problems };
+}
+
+// What each registry kind is over OSC (osc.json "settings").
+const SETTING_TYPES = { Bool: 'bool', Enum: 'enum', Integer: 'int', Number: 'float', StringOrNull: 'string', Ballistics: 'object', Derived: 'object' };
+
+export function checkOscMap({ reference, map, controlSource, projectSource, isolatedSources = [] }) {
   const errors = [];
   const err = msg => errors.push(msg);
   const catalog = map?.catalog ?? {};
@@ -249,6 +278,35 @@ export function checkOscMap({ reference, map, controlSource, isolatedSources = [
     }
   }
 
+  // Rule 7: the show settings /liveplay/project/setting/<key> takes are the server's, each with its type.
+  const { registry, problems: settingProblems } = settingsRegistry(projectSource);
+  settingProblems.forEach(err);
+  const settings = map?.settings ?? {};
+  const settingsExcluded = map?.settingsExcluded ?? {};
+  if (registry) {
+    for (const [k, r] of Object.entries(registry)) {
+      const s = settings[k];
+      if (!s && !(k in settingsExcluded)) { err(`Rule 7: show setting ${k} (${r.kind}) is in settings_registry() but neither in osc.json settings nor settingsExcluded`); continue; }
+      if (s && k in settingsExcluded) err(`Rule 7: show setting ${k} is in both settings and settingsExcluded`);
+      if (!s) {
+        if (!(typeof settingsExcluded[k] === 'string' && settingsExcluded[k].trim())) err(`Rule 7: show setting ${k} is excluded without a reason`);
+        continue;
+      }
+      if (r.kind === 'Relocated') { err(`Rule 7: show setting ${k} moved to the person's preferences; it belongs in settingsExcluded`); continue; }
+      const want = SETTING_TYPES[r.kind];
+      if (!want) { err(`Rule 7: show setting ${k} has kind ${r.kind}, which this check doesn't know`); continue; }
+      if (s.type !== want) err(`Rule 7: show setting ${k} is ${r.kind} in settings_registry(), so its type is ${want}, not ${JSON.stringify(s.type)}`);
+      if ((r.kind === 'StringOrNull') !== (s.nullable === true)) err(`Rule 7: show setting ${k}: nullable must be ${r.kind === 'StringOrNull'} (it is ${r.kind})`);
+      if ((r.kind === 'Derived') !== (s.writable === false)) err(`Rule 7: show setting ${k}: ${r.kind === 'Derived' ? 'computed by the server, so "writable": false' : 'writable, so no "writable": false'}`);
+      if (r.kind === 'Enum' && JSON.stringify(s.values) !== JSON.stringify(r.allowed)) err(`Rule 7: show setting ${k} takes ${JSON.stringify(r.allowed)}, but osc.json lists ${JSON.stringify(s.values)}`);
+      if ((r.kind === 'Integer' || r.kind === 'Number') && (s.min !== r.min || s.max !== r.max)) err(`Rule 7: show setting ${k} is clamped to ${r.min}..${r.max}, but osc.json says ${s.min}..${s.max}`);
+      for (const f of Object.keys(s)) if (!['type', 'values', 'min', 'max', 'nullable', 'writable', 'doc'].includes(f)) err(`Rule 7: show setting ${k} has unexpected field "${f}"`);
+    }
+    for (const k of [...Object.keys(settings), ...Object.keys(settingsExcluded)])
+      if (!registry[k]) err(`Rule 7: osc.json names show setting ${k}, which settings_registry() doesn't have`);
+  }
+  for (const k of Object.keys(settings)) if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(k)) err(`Rule 7: show setting ${k} can't be an address part`);
+
   // Rule 6: isolation.
   for (const [path, content] of isolatedSources) {
     const text = stripComments(content);
@@ -267,6 +325,7 @@ export function checkOscMap({ reference, map, controlSource, isolatedSources = [
     `Addresses: ${addresses.length} entries (${Object.entries(byKind).map(([s, n]) => `${s} ${n}`).join(', ')}), ${templates.length} with mirrored forms; no duplicates or overlaps.`,
     `Tunnel deny-list: ${[...denied].length} HTTP routes refused to API tokens (${rules.length} rules from control_server.cpp), all excluded.`,
     `Isolation: ${isolatedSources.length} source file(s) under ${ISOLATED_DIRS.join(', ')}; no forbidden includes.`,
+    `Show settings: ${Object.keys(settings).length} reachable as /liveplay/project/setting/<key>, ${Object.keys(settingsExcluded).length} excluded; all of settings_registry()'s ${Object.keys(registry ?? {}).length}, each with its type.`,
   ];
   return { errors, summary };
 }
@@ -289,9 +348,10 @@ export async function loadInputs(root, { referencePath, mapPath } = {}) {
   const reference = JSON.parse(await read(referencePath ?? 'docs-site/public/api/reference.json'));
   const map = JSON.parse(await read(mapPath ?? 'docs-site/public/api/osc.json'));
   const controlSource = await read('server/src/net/control_server.cpp');
+  const projectSource = await read('server/src/core/project_state.cpp');
   const isolatedSources = [];
   for (const dir of ISOLATED_DIRS) isolatedSources.push(...await sourcesUnder(root, dir));
-  return { reference, map, controlSource, isolatedSources };
+  return { reference, map, controlSource, projectSource, isolatedSources };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

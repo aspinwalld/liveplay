@@ -14,7 +14,7 @@
     "<band>": { "pattern": "[1-9][0-9]*", "doc": "EQ band 1..32 (D-25)" },
     "<out>": { "pattern": "[1-9][0-9]*", "doc": "Master output channel, 1-based (D-25)" },
     "<lane>": { "pattern": "[1-9][0-9]*", "doc": "Bus meter lane, 1-based" },
-    "<key>": { "pattern": "[A-Za-z][A-Za-z0-9_]*", "doc": "Show setting key as the settings registry names it" },
+    "<key>": { "pattern": "[A-Za-z][A-Za-z0-9_]*", "doc": "Show setting key, as this file's settings table names it (the server's settings registry, checked by check-osc-map.mjs)" },
     "<op>": { "pattern": "[a-z_]+", "doc": "doc_patch operation" },
     "<address>": { "pattern": ".+", "rest": true, "doc": "The original address, without its leading slash; spans parts" }
   },
@@ -24,6 +24,32 @@
     "/liveplay/bus/<bus>": ["/liveplay/bus_id/<id>"],
     "/liveplay/meter/bus/<bus>": ["/liveplay/meter/bus_id/<id>"],
     "/liveplay/meter/cue/<cue>": ["/liveplay/meter/cue_id/<uuid>"]
+  },
+  "settings": {
+    "ltcOutput": { "type": "string", "nullable": true, "doc": "Logical timecode output; N (nil) or an empty string disconnects it" },
+    "outputTarget": { "type": "enum", "values": ["ebu-r128", "streaming", "radio", "netflix", "live"] },
+    "meterBallistics": { "type": "enum", "values": ["digital-ppm", "ppm-i", "ppm-ii", "vu", "instant", "custom"] },
+    "meterBallisticsCustom": { "type": "object", "doc": "JSON text: attackMs, releaseMs, rmsWindowMs" },
+    "disableLimiter": { "type": "bool" },
+    "defaultTransitionMode": { "type": "enum", "values": ["crossfade", "start-next"] },
+    "goContinuesFrom": { "type": "enum", "values": ["earliest", "latest"] },
+    "autoCueNextWithoutEndBehavior": { "type": "bool" },
+    "stopAllFadeMs": { "type": "int", "min": 0, "max": 60000 },
+    "stopAllStopsPreview": { "type": "bool" },
+    "stopAllFiresEvents": { "type": "bool" },
+    "stopAllUsesItemFade": { "type": "bool" },
+    "disableAutoVolumeAndTrim": { "type": "bool" },
+    "disableSilenceWarning": { "type": "bool" },
+    "autoSave": { "type": "bool" },
+    "indexDisplayStart": { "type": "int", "min": 0, "max": 1000000 },
+    "outputTargetLevels": { "type": "object", "writable": false, "doc": "Computed from outputTarget; JSON text" }
+  },
+  "settingsExcluded": {
+    "defaultOutputDevice": "Legacy: moved onto the buses when a show loads, and erased from it",
+    "previewDevice": "Legacy: moved onto the Preview bus when a show loads, and erased from it",
+    "ltcDevice": "Legacy: moved onto ltcOutput when a show loads, and erased from it",
+    "meterMode": "Belongs to the person, not the show (PATCH /api/prefs)",
+    "uiScrollToPlaying": "Belongs to the person, not the show (PATCH /api/prefs)"
   },
   "catalog": {
     "GET /api/health": { "status": "curated" },
@@ -369,7 +395,8 @@
       "kind": "query",
       "handler": "query.whoami",
       "covers": ["GET /api/whoami"],
-      "since": "2.7.0"
+      "since": "2.7.0",
+      "doc": "This OSC client as LivePlay sees it: clientIp, isLocal (as GET /api/whoami answers for a REST client), transport, role, connected, login (D-38)"
     },
     {
       "address": "/liveplay/state",
@@ -742,7 +769,7 @@
       "class": "state",
       "writable": false,
       "handler": "cue.state",
-      "covers": ["frame:cue_state"],
+      "covers": ["frame:cue_state", "GET /api/state/summary"],
       "since": "2.7.0"
     },
     {
@@ -752,7 +779,7 @@
       "class": "state",
       "writable": false,
       "handler": "cue.state",
-      "covers": ["frame:cue_state"],
+      "covers": ["frame:cue_state", "GET /api/state/summary"],
       "since": "2.7.0"
     },
     {
@@ -762,7 +789,7 @@
       "class": "state",
       "writable": false,
       "handler": "cue.state",
-      "covers": ["frame:cue_state"],
+      "covers": ["frame:cue_state", "GET /api/state/summary"],
       "since": "2.7.0"
     },
     {
@@ -773,7 +800,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0"
     },
     {
@@ -784,7 +811,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0"
     },
     {
@@ -795,7 +822,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0"
     },
     {
@@ -805,7 +832,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0",
       "doc": "\"01:23.4\"; h:mm:ss from an hour; sent only when the text changes (D-27)"
     },
@@ -816,7 +843,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0",
       "doc": "\"-01:23.4\" (D-27)"
     },
@@ -848,8 +875,9 @@
       "class": "state",
       "writable": false,
       "handler": "cue.state",
-      "covers": ["GET /api/project/items", "patch:item_updated"],
-      "since": "2.7.0"
+      "covers": ["GET /api/project/items", "GET /api/state/summary", "patch:item_updated"],
+      "since": "2.7.0",
+      "doc": "Trimmed length: the out point (or the file's end) less the in point, so elapsed + remaining = duration (D-38)"
     },
     {
       "address": "/liveplay/cue/<cue>/number",
@@ -992,7 +1020,7 @@
       "writable": true,
       "field": "displayName",
       "handler": "cue.field",
-      "covers": ["PATCH /api/project/items/<string>", "GET /api/project/items", "patch:item_updated"],
+      "covers": ["PATCH /api/project/items/<string>", "GET /api/project/items", "patch:item_updated", "GET /api/state/summary"],
       "since": "2.7.0"
     },
     {
@@ -1003,7 +1031,7 @@
       "writable": true,
       "field": "color",
       "handler": "cue.field",
-      "covers": ["PATCH /api/project/items/<string>", "GET /api/project/items", "patch:item_updated"],
+      "covers": ["PATCH /api/project/items/<string>", "GET /api/project/items", "patch:item_updated", "GET /api/state/summary"],
       "since": "2.7.0"
     },
     {
@@ -1058,7 +1086,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0"
     },
     {
@@ -1069,7 +1097,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0"
     },
     {
@@ -1080,7 +1108,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0"
     },
     {
@@ -1090,7 +1118,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0",
       "doc": "\"01:23.4\"; h:mm:ss from an hour; sent only when the text changes (D-27)"
     },
@@ -1101,7 +1129,7 @@
       "class": "time",
       "writable": false,
       "handler": "cue.time",
-      "covers": ["frame:meters"],
+      "covers": ["frame:meters", "GET /api/state/summary", "GET /api/project/items"],
       "since": "2.7.0",
       "doc": "\"-01:23.4\" (D-27)"
     },
@@ -1113,8 +1141,9 @@
       "class": "state",
       "writable": false,
       "handler": "cue.state",
-      "covers": ["GET /api/project/items", "patch:item_updated"],
-      "since": "2.7.0"
+      "covers": ["GET /api/project/items", "GET /api/state/summary", "patch:item_updated"],
+      "since": "2.7.0",
+      "doc": "Trimmed length: the out point (or the file's end) less the in point, so elapsed + remaining = duration (D-38)"
     },
     {
       "address": "/liveplay/cart/<p.c>/id",
@@ -1123,7 +1152,7 @@
       "class": "state",
       "writable": false,
       "handler": "cue.state",
-      "covers": ["GET /api/cart/pages", "patch:cart_slot_set", "patch:cart_slot_cleared"],
+      "covers": ["GET /api/state/summary", "GET /api/cart/pages", "patch:cart_slot_set", "patch:cart_slot_cleared"],
       "since": "2.7.0",
       "doc": "Bound item uuid; empty when the slot is free"
     },
@@ -1134,8 +1163,9 @@
       "class": "state",
       "writable": false,
       "handler": "cue.state",
-      "covers": ["GET /api/cart/pages"],
-      "since": "2.7.0"
+      "covers": ["GET /api/state/summary", "GET /api/cart/pages"],
+      "since": "2.7.0",
+      "doc": "The bound item's type, or tab for a cart that plays a playlist tab; empty when the slot is free"
     },
     {
       "address": "/liveplay/cart/<p.c>/bind",
@@ -1289,7 +1319,7 @@
       "class": "state",
       "writable": true,
       "handler": "preview.mono",
-      "covers": ["POST /api/preview/mono", "POST /api/monitor/mono", "patch:monitor_mono_changed"],
+      "covers": ["POST /api/preview/mono", "POST /api/monitor/mono", "patch:monitor_mono_changed", "GET /api/buses"],
       "since": "2.7.0"
     },
     {
@@ -1306,7 +1336,7 @@
       "class": "state",
       "writable": false,
       "handler": "project.read",
-      "covers": ["GET /api/project/header", "patch:project_changed"],
+      "covers": ["GET /api/state/summary", "patch:project_changed"],
       "since": "2.7.0"
     },
     {
@@ -1316,7 +1346,7 @@
       "class": "state",
       "writable": false,
       "handler": "project.read",
-      "covers": ["GET /api/project/header", "patch:project_changed"],
+      "covers": ["GET /api/state/summary", "patch:project_changed"],
       "since": "2.7.0"
     },
     {
@@ -1326,7 +1356,7 @@
       "class": "state",
       "writable": false,
       "handler": "project.read",
-      "covers": ["GET /api/project/header", "patch:project_changed"],
+      "covers": ["GET /api/state/summary", "patch:project_changed"],
       "since": "2.7.0"
     },
     {
@@ -1392,7 +1422,7 @@
       "handler": "project.setting",
       "covers": ["PATCH /api/project/settings", "GET /api/project/header", "patch:settings_patched"],
       "since": "2.7.0",
-      "doc": "Any registered show setting; the value takes the key's type"
+      "doc": "A show setting osc.json's settings table names; written as its type there, read as the API reports it (N when the show doesn't set it, so LivePlay's default applies)"
     },
     {
       "address": "/liveplay/buses",
@@ -1529,7 +1559,8 @@
       "field": "output.type",
       "handler": "bus.field",
       "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "patch:buses_patched", "patch:outputs_changed"],
-      "since": "2.7.0"
+      "since": "2.7.0",
+      "doc": "A new type routes the bus to its own target (bus: the master bus; output: the output the master bus plays to); write output/target after it to choose another"
     },
     {
       "address": "/liveplay/bus/<bus>/output/target",
@@ -1541,7 +1572,7 @@
       "handler": "bus.field",
       "covers": ["PATCH /api/buses/<string>", "GET /api/buses/<string>", "patch:buses_patched", "patch:outputs_changed"],
       "since": "2.7.0",
-      "doc": "Bus id for type bus; logical output for type output"
+      "doc": "Bus id for type bus; logical output for type output; a bus of type none takes a type first"
     },
     {
       "address": "/liveplay/bus/<bus>/send/<dest>/level",

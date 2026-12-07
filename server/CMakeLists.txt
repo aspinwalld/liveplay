@@ -185,6 +185,7 @@ add_library(liveplay-osc-plugin STATIC
     src/plugins/osc/handlers_later.cpp
     src/plugins/osc/handlers_master.cpp
     src/plugins/osc/handlers_project.cpp
+    src/plugins/osc/handlers_query.cpp
     src/plugins/osc/handlers_transport.cpp
     src/plugins/osc/lanes.cpp
     src/plugins/osc/net.cpp
@@ -193,7 +194,9 @@ add_library(liveplay-osc-plugin STATIC
     src/plugins/osc/settings.cpp
     src/plugins/osc/shared.cpp
     src/plugins/osc/space.cpp
+    src/plugins/osc/state.cpp
     src/plugins/osc/tunnel.cpp
+    src/plugins/osc/values.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/osc_map_data.cpp"
 )
 target_include_directories(liveplay-osc-plugin PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -552,7 +555,12 @@ if(LIVEPLAY_BUILD_TESTS)
     # patterns, the handlers it names against those built, the tunnel's
     # deny-list against control_server.cpp's own rules (read from the source),
     # and what each command sends, through a fake API; and the argument rules.
-    foreach(_osc_test clients lanes address coerce)
+    #
+    # And the state model (OSC WP7): the values every leaf shares (numbers,
+    # lengths, time text, dB and faders), the frames it takes and what they
+    # change, the derived current and next against summaries, and each leaf
+    # and query read and written through a fake API.
+    foreach(_osc_test clients lanes address coerce state)
         add_executable(liveplay-osc-${_osc_test}-tests tests/osc_${_osc_test}_test.cpp src/logger.cpp)
         target_include_directories(liveplay-osc-${_osc_test}-tests
             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins/osc

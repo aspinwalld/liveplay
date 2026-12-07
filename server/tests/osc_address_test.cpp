@@ -124,6 +124,8 @@ static void fake_show(FakeApi& api) {
                                     {{"id", "b-prev"}, {"number", 2}, {"order", 1}, {"preview", true},
                                      {"monoCheck", true}}})}},
         {}};
+    // The buses as GET /api/buses has them (the summary's are its compact copy).
+    api.answers["GET /api/buses"] = {200, api.answers["GET /api/state/summary"].body["buses"], {}};
     api.answers["GET /api/project/tabs"] = {
         200, json{{"cartPages", json::array({{{"slotBase", 0}, {"size", 16}}, {{"slotBase", 64}, {"size", 8}}})},
                   {"limits", {{"defaultCartsPerPage", 16}}}},
@@ -134,7 +136,7 @@ struct Rig {
     FakeApi api;
     const AddressMap& map = AddressMap::embedded();
     HandlerTable table = handler_table();
-    Who who{1, Transport::udp, Role::control, "client-token", "test client", false};
+    Who who{1, Transport::udp, Role::control, "client-token", "test client", false, "127.0.0.1", true};
 
     Rig() { fake_show(api); }
 
@@ -657,8 +659,8 @@ int main() {
         for (const int code : {401, 403}) {
             Rig no;
             no.api.answers["GET /api/buses/zz"] = {code, json{{"error", "not for this token"}}, {}};
-            const auto o = no.run("/liveplay/api", {s("GET"), s("/api/buses/zz")});
-            const json b = o.answer ? json::parse(o.answer->args.at(0).s) : json{};
+            const auto refused = no.run("/liveplay/api", {s("GET"), s("/api/buses/zz")});
+            const json b = refused.answer ? json::parse(refused.answer->args.at(0).s) : json{};
             both_denied = both_denied && b["status"] == "denied" && b["data"]["http"] == code;
             seen += b.dump() + " ";
         }

@@ -3,10 +3,10 @@
 // ones only LivePlay sends
 // -----------------------------------------------------------------------------
 // Each name the map uses is registered, so the start-up check holds the map
-// and the build together from the first address on (handlers.hpp). Until the
-// state model (WP7) reads leaves and answers queries, subscriptions (WP8)
-// and meters (WP10) are built, these answer an error that says so; each work
-// package replaces its own entries here with the real handlers.
+// and the build together from the first address on (handlers.hpp). Until
+// subscriptions (WP8) and meters (WP10) are built, these answer an error that
+// says so; each work package replaces its own entries here with the real
+// handlers.
 // =============================================================================
 #include "handlers.hpp"
 
@@ -23,24 +23,8 @@ Handler not_yet(std::string what) {
 } // namespace
 
 void add_later_handlers(HandlerTable& t) {
-    const std::string leaf = "LivePlay's OSC interface doesn't read or write this yet: leaves come with its "
-                             "state model (WP7)";
-    for (const char* name :
-         {"advance.read", "bus.dsp", "bus.fader", "bus.field", "bus.gain", "bus.mute", "bus.pan", "bus.pfl",
-          "bus.send_fader", "bus.send_level", "bus.send_tap", "cue.field", "cue.state", "cue.time", "cue.volume",
-          "master.fader", "master.gain", "master.limiter", "master.trim", "next.read", "preview.mono",
-          "preview.read", "project.progress", "project.read", "project.setting", "selection.read", "ui.locale",
-          "ui.showmode"})
-        t[name] = not_yet(leaf);
-
     const std::string meter = "LivePlay's OSC interface doesn't send meters yet (WP10)";
     for (const char* name : {"meter.bus", "meter.cue", "meter.lane", "meter.master"}) t[name] = not_yet(meter);
-
-    const std::string query = "LivePlay's OSC interface doesn't answer this query yet: queries come with its "
-                              "state model (WP7)";
-    for (const char* name : {"query.buses", "query.cart_pages", "query.cuelist", "query.engine_stats",
-                             "query.health", "query.state", "query.tabs", "query.whoami"})
-        t[name] = not_yet(query);
 
     const std::string subs = "LivePlay's OSC interface doesn't take subscriptions yet (WP8)";
     for (const char* name : {"session.subscribe", "session.unsubscribe", "session.bundles"}) t[name] = not_yet(subs);
