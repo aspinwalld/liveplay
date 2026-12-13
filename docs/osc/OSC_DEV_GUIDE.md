@@ -60,7 +60,8 @@ server/src/plugins/
     settings.cpp     the osc settings as the plugin reads them; allow-list networks and admission
     clients.cpp      client table: admission, cap, leases, roles, error budget (no sockets; unit-tested)
     shared.cpp       what the network and dispatch threads share: settings, clients, counters
-    net.cpp          UDP socket, TCP acceptor and sessions, framing, rebind and retry, the lease sweep
+    net.cpp          UDP socket, TCP acceptor and sessions, framing, rebind and retry, the lease sweep; the
+                     flush to subscribers and destinations, and finding a destination's host
     lanes.cpp        each client's messages in order, several clients in parallel
     replies.cpp      /liveplay/reply/... messages
     dispatch.cpp     address resolution, patterns (D-12), the session addresses, running handlers, replies
@@ -74,7 +75,9 @@ server/src/plugins/
     state.cpp        state model: the session's frames, the show's document kept until one changes it, the
                      sequencer's wait, /liveplay/notify/<op>
     values.cpp       values as OSC gives them: cue numbers, trimmed length, time text, dB and fader travel
-    subs.cpp         subscriptions, broadcast destinations, rate classes, coalescing, flush
+    subs.cpp         subscriptions, broadcast destinations, rate classes, coalescing, what each flush sends
+    watch.cpp        reads what subscribers are sent: after a frame, at the time rate while a cue is on air,
+                     and every second
     control.cpp      continuous-control coalescing and the live + settle writer (D-15)
 server/include/liveplay/net/api_client_local.hpp
 server/src/net/api_client_local.cpp     in-process ApiClient: loopback REST + virtual session
@@ -98,7 +101,7 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 
 | File | WP | Change |
 |---|---|---|
-| `server/CMakeLists.txt` | 1, 2, 3, 4, 5, 6, 7 | New targets; embed `osc.json` (6); tests |
+| `server/CMakeLists.txt` | 1, 2, 3, 4, 5, 6, 7, 8 | New targets; embed `osc.json` (6); tests |
 | `server/include/liveplay/events/osc.hpp`, `server/src/events/osc.cpp` | 1 | Become thin forwards to `liveplay/osc/codec.hpp`; event plugins must behave identically |
 | `server/src/main.cpp` | 2, 3, 4 | Start service plugins after `ControlServer::start()`, stop them before it stops (2); hand them the real `ApiClient` (3); their settings source, and the registry to the control server (4) |
 | `server/include/liveplay/net/control_server.hpp`, `server/src/net/control_server.cpp` | 3, 4, 4b | Virtual sessions; WS-command entry without a socket; `GET /api/osc/status`; `POST /api/buses/<id>/send` and bus `number` in the bus routes (4b) |
@@ -107,8 +110,8 @@ docs-site/scripts/check-osc-map.test.mjs  its teeth-checks (§5.2)
 | `server/include/liveplay/core/project_state.hpp`, `server/src/core/project_state.cpp` | 4b | Bus `number` only (see "must not be touched") |
 | `client/app/components/MixerStrip.vue`, `BusMenu.vue`, `client/app/types/project.ts`, `client/locales/*.json`, `client/tests/mixer-regression-tests.js` | 4b | The number on the strip; Renumber in the strip menu |
 | `docs-site/scripts/check-api-reference.mjs` | 6 | A service plugin's `{"type", …}` is a WebSocket command it sends, not a frame the server emits; each must be a command the server takes |
-| `docs-site/public/api/reference.json` | 4, 4b, 5 | Catalog the new routes (`check-api-reference.mjs` requires it); the OSC plugin's `status` (5) |
-| `server/tests/e2e/server-config-e2e.js`, `server/tests/e2e/README.md` | 4, 5, 6, 7 | The `osc` object (4); the real plugin in a release build (5); the README's rows for WP6's suites (6) and what WP7 adds to them (7) |
+| `docs-site/public/api/reference.json` | 4, 4b, 5, 8 | Catalog the new routes (`check-api-reference.mjs` requires it); the OSC plugin's `status` (5), with its subscriptions and destinations (8) |
+| `server/tests/e2e/server-config-e2e.js`, `server/tests/e2e/README.md` | 4, 5, 6, 7, 8 | The `osc` object (4); the real plugin in a release build (5); the README's rows for WP6's suites (6), what WP7 adds to them (7), and WP8's suites (8) |
 | `client/app/components/SettingsPane*.vue`, `client/locales/*.json`, `client/tests/settings-form-placement-tests.js` | 11 | Settings > OSC |
 | `.github/workflows/*.yml` | 12 | One job running the Node checks, added at the end of the OSC work (D-32); **ask the user first** |
 | `docs/README.md`, `docs-site/app/data/releases.ts` | 12 | Index entry, 2.7 notes |
@@ -1289,6 +1292,110 @@ its own commit/PR).
 - **Accept:** a subscriber sees each change once, within 40 ms of the frame for state; time class at its rate
   ±10 %; meters never selected by `//`; a destination added in Settings receives within one flush.
 - **Tests:** `osc-subscribe-e2e.js`, `osc-broadcast-e2e.js` (short lease via config for speed).
+- **Status:** done 2026-12-13. What was built (the user's decisions, and the choices for review: D-39):
+  - `src/plugins/osc/`, new:
+    - `subs`: the subscriptions and destinations. A sink is a client (its patterns last as long as it does) or a
+      destination from `osc.destinations`. The table keeps the newest value of each address read and, for each
+      sink, the addresses whose newest value it hasn't been sent, and its notifications (at most 256; the oldest
+      dropped and counted). It works out who a pattern reaches (meters and notifications only when named), the
+      snapshot, each sink's rates (each on its own beat) and byte budget, bundles, T and F, and which
+      destinations are merged into a UDP client. No sockets, no API and no clock of its own.
+    - `watch`: a thread that reads what the sinks' patterns reach, through the leaves' own handlers, and offers it
+      to the table: 5 ms after a frame or a kick, at the fastest time rate asked for while a cue is on air, and
+      every second whatever happens. Between passes it keeps each route it read until a frame names it or it is
+      too old. With the login on, it drops the subscriptions of a client whose token is no longer valid.
+  - `net`: a flush every 20 ms (each sink's packets, a TCP client 64 KiB behind skipped, one whose socket has
+    taken nothing for 2 s while something waits closed); each destination's host looked up off the I/O thread,
+    IPv4 first, and sent to from OSC's UDP socket where that can reach it, else from a socket of its own; the UDP
+    socket asks for 1 MiB receive and send buffers and allows broadcast addresses, and reports the receive buffer
+    it was given.
+  - `dispatch`: `/liveplay/subscribe`, `/liveplay/unsubscribe`, `/liveplay/bundles` and the new
+    `/liveplay/booleans ,s tf|int` (D-39), which also turns a bool leaf's read answer into T or F; a command or a
+    write that succeeds kicks the watcher; `/liveplay/disconnect` ends the client's subscriptions and resets both
+    options. `state` passes every change on (the `doc_patch` ops, `cue_state`, `playback_snapshot`, an overflow)
+    and hands its notifications to the table. `space`: a show seeded with the routes the watcher kept.
+  - `plugin`: destinations from the settings, applied live (the log says which start and stop being sent to);
+    the status adds each client's `subscriptions`, `bundles` and `booleans`, `destinations`, `watch`,
+    `udp.receiveBuffer`, and the counters `pushed`, `pushDropped` and `eventsDropped` (`reference.json`, with a new
+    `OscDestinationStatus`).
+  - `osc.json`: `/liveplay/booleans`; the subscribe and notify docs say what reaches what (D-39).
+
+  Where the build differs from this guide:
+  - §3.6 takes the times from the meters frame's playheads. They come from the summary instead, read again at
+    the fastest rate a sink asks for, never above the server's meterHz, while a cue is on air (the user's choice,
+    D-39), so a pushed time agrees with a read of it.
+  - §3.7's flush sends state before time before meter. Notifications and the changed messages go first: they are
+    events, each one counted, not a value that can wait for a newer one.
+  - §3.7 takes the rate as `,i hz`; any number is taken, rounded to whole times a second.
+  - §3.7 merges a client and a destination at the same `ip:port`; the client's port is the one its replies go to
+    (`/liveplay/replyPort`), which is where a device listening there receives.
+  - A notification reaches only a pattern that starts `/liveplay/notify/`, as a meter only one that starts
+    `/liveplay/meter/` (the user's choice, D-39). A meter subscription answers an error naming WP10.
+  - New files beyond §2's first layout: `watch.cpp`, `watch.hpp` (now in §2).
+  - Touched beyond this WP's list: `docs-site/public/api/reference.json`, `server/CMakeLists.txt` and
+    `server/tests/e2e/README.md` (WP8 is now in their §2 rows); `server/tests/e2e/lib/osc-harness.js` gains
+    clients that keep each packet with when it came.
+
+  Test results:
+  - `osc_subs_test` (93 checks, new: who a pattern reaches; the snapshot; each change once, an unread value kept
+    and a gone one forgotten; the rates, the ceiling and the budget's bank and pace; bundles, T and F, a push too
+    big for UDP, the notifications' cap; `maxPatternsPerClient`, unsubscribing, forget and retain; destinations
+    from the settings and in the table; merges, and a client that unsubscribes everything still sending for the
+    destination merged into it; the routes a frame makes stale; the watcher's passes against a
+    fake show, its thread after a frame and ticking at 10 Hz while a cue is on air) passes under MSVC `/W4`,
+    every plugin file recompiled with no warning. CTest: 27 suites.
+  - `osc-subscribe-e2e.js` (71 checks): a change reached a subscriber 6 to 26 ms after the WebSocket frame
+    (40 ms allowed); a playing cue's elapsed came 30 times in 3 s at 10 Hz, 12 at 4 Hz and 90 at the 30 Hz cap;
+    a big snapshot (80 cues, 134 KB at 16 KB/s) took 8.06 s where the budget says 7.96 s; a TCP subscriber that
+    stopped reading was closed after 3.3 s of 6 KB notifications; the login, a revoked token, the lease, the
+    status. `osc-broadcast-e2e.js` (42 checks): a destination added in Settings was sent its values 5.3 ms after
+    the answer; 12 time values in 3 s at its default 4 Hz and 60 at 20 Hz; a merged one sent each change once. Both
+    ran three times, the last against the final build (a change 21.6 and 25.5 ms after its frame). `osc-commands-e2e.js` (85: a meter subscription naming WP10 where it checked WP8's error), the
+    parity suite (400), `osc-net-e2e.js` (103), `osc-apiclient-e2e.js` (56), `service-plugins-e2e.js` (38),
+    `server-config-e2e.js` (85 on the release build, 86 on the test-plugin build) and `stability-e2e.js` (19,
+    both builds) pass. The Node checks pass: `check-osc-map.mjs` (193 addresses), its teeth, and
+    `check-api-reference.mjs`.
+  - Planted bugs (a scratch runner, as WP7's): 42, each built and run against the suites that should catch it
+    (`subs` 23, `watch` 8, `net` 4, `dispatch` 4, `plugin` 2, `state` 1), every file restored byte for byte
+    after: all 42 caught. Designing them found three checks missing, added before the run: a token revoked
+    under the login (the subscribe suite's last section), a value unread then read again unchanged, and a route
+    that fails then answers again. The first run missed two. One was caught by other checks than the one it
+    named: the first subscriber's values come from the watcher's first read, so only the second subscriber's
+    snapshot shows it. The other was a gap: the merge test unsubscribed while values still waited for the
+    client, so its sink was kept either way. It now sends what waits first, and checks that a later change
+    still reaches the destination through the client.
+  - Linux (WSL Ubuntu-26.04, GCC 15.2, the server's warning flags): every plugin file compiles with no warning.
+    The subs test had two missing-initializer warnings, fixed. `osc_subs` (93), `osc_state` (122),
+    `osc_address` (116), `osc_coerce` (40), `osc_clients` (54), `osc_lanes` (13) and `service_registry` (75)
+    pass under ASan+UBSan and under TSan. A loopback harness (scratch, as WP6's and WP7's) runs the real plugin's
+    sockets under both, 10 checks, twice:
+    - a UDP snapshot, and a change once;
+    - every notification to a TCP client, in bundles;
+    - a destination named `localhost` looked up IPv4 first and sent to from OSC's port, and with UDP off from
+      a socket of its own;
+    - a TCP subscriber with a 4 KB receive buffer that stops reading, closed after 3950 notifications of 6 KB
+      (8.7 s);
+    - the receive buffer: 1 MiB. WSL's `net.core.rmem_max` is 4 MiB, and asio reports half the kernel's
+      figure, which counts the kernel's bookkeeping.
+
+    GCC's other warnings aren't in WP8's code: asio's fences under TSan, libstdc++'s `std::function` and glibc's
+    string header at `-O1`, `logger.cpp`, and WP1's `codec.cpp` (open since WP7).
+
+  Found on the way:
+  - Once, a scratch server took 10 s to start (a gap after the audio engine started, before the control server
+    listened), so the harness gave up waiting for its pidfile; the next start took under a second. Not OSC code;
+    the harness's 10 s wait is unchanged.
+  - The parity matrix (§5.3) also lists `/liveplay/notify/cue_state`. `cue_state` is a frame of its own, not a
+    `doc_patch` op, and osc.json's notify covers don't list it, so nothing sends it; the watcher reads what it
+    changes instead (D-39).
+  - `//` is large: a three-cue show is 740 values, as every cue is reachable by number, by id, and as
+    `selected`, `next` and `current`. A client that wants less names less.
+
+  Left for later WPs:
+  - WP9: the continuous leaves' writes. WP10: meters, the meter class's rates, and a destination's `meterHz`
+    (read and kept now, unused).
+  - Preview's mono toggle still reads, then sets the opposite (WP6).
+  - Not verified: macOS (Clang), and the e2e suites on Linux (the harness above runs the plugin's sockets there).
 
 ### WP9: Continuous controls
 

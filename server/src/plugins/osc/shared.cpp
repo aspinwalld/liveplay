@@ -20,15 +20,20 @@ nlohmann::json Counters::to_json() const {
         {"admitted", admitted.load()},
         {"expired", expired.load()},
         {"closed", closed.load()},
+        {"pushed", pushed.load()},
+        {"pushDropped", push_dropped.load()},
+        {"eventsDropped", events_dropped.load()},
     };
 }
 
 nlohmann::json TransportState::to_json() const {
-    return {
+    nlohmann::json j{
         {"listening", listening},
         {"address", address.empty() ? nlohmann::json(nullptr) : nlohmann::json(address)},
         {"error", error.empty() ? nlohmann::json(nullptr) : nlohmann::json(error)},
     };
+    if (receive_buffer > 0) j["receiveBuffer"] = receive_buffer;
+    return j;
 }
 
 Shared::Shared(const Settings& s, Counters& c) : settings(s), counters(c) {

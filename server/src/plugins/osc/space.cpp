@@ -129,7 +129,7 @@ const json* Show::get(const std::string& path, std::string_view what, std::strin
         slot.tried = true;
         const ApiResponse r = api_.request("GET", path);
         if (r.status == 200) {
-            slot.body = r.body;
+            slot.body = std::make_shared<const json>(r.body);
         } else {
             // Remembered, so a pattern over many targets asks once, not each time.
             slot.error = r.status ? std::format("LivePlay answered HTTP {} when asked for {}", r.status, what)
@@ -140,7 +140,19 @@ const json* Show::get(const std::string& path, std::string_view what, std::strin
         why = it->second.error;
         return nullptr;
     }
-    return &*it->second.body;
+    return it->second.body.get();
+}
+
+void Show::seed(const std::string& path, std::shared_ptr<const json> body) {
+    if (!body) return;
+    reads_[path] = Cached{true, std::move(body), {}};
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<const json>>> Show::answered() const {
+    std::vector<std::pair<std::string, std::shared_ptr<const json>>> out;
+    for (const auto& [path, c] : reads_)
+        if (c.body) out.emplace_back(path, c.body);
+    return out;
 }
 
 const json* Show::summary(std::string& why) { return get("/api/state/summary", "its state", why); }

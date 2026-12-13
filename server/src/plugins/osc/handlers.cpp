@@ -228,6 +228,19 @@ const std::string& answer_address(const Call& c) {
     return c.target.address.empty() ? c.message.address : c.target.address;
 }
 
+bool boolean_leaf(const AddressMap& map, const Address& a, const Target& t) {
+    if (a.kind != Kind::leaf) return false;
+    if (a.entry.value("type", std::string{}) == "bool") return true;
+    if (a.has("<key>"))
+        if (const Setting* s = map.setting(t.value("<key>"))) return s->type == "bool";
+    return false;
+}
+
+liveplay::osc::Message as_booleans(liveplay::osc::Message m, bool tf) {
+    if (tf && m.args.size() == 1 && m.args[0].type == 'i') m.args[0] = liveplay::osc::Arg::boolean(m.args[0].i != 0);
+    return m;
+}
+
 std::string text_of(const nlohmann::json& j, const char* key) {
     if (!j.is_object()) return {};
     const auto it = j.find(key);

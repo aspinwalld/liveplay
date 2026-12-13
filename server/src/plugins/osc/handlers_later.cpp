@@ -4,9 +4,9 @@
 // -----------------------------------------------------------------------------
 // Each name the map uses is registered, so the start-up check holds the map
 // and the build together from the first address on (handlers.hpp). Until
-// subscriptions (WP8) and meters (WP10) are built, these answer an error that
-// says so; each work package replaces its own entries here with the real
-// handlers.
+// meters (WP10) are built, they answer an error that says so; that work
+// package replaces these entries with the real handlers. (Subscriptions, WP8,
+// are the dispatcher's own: dispatch.hpp.)
 // =============================================================================
 #include "handlers.hpp"
 
@@ -25,9 +25,6 @@ Handler not_yet(std::string what) {
 void add_later_handlers(HandlerTable& t) {
     const std::string meter = "LivePlay's OSC interface doesn't send meters yet (WP10)";
     for (const char* name : {"meter.bus", "meter.cue", "meter.lane", "meter.master"}) t[name] = not_yet(meter);
-
-    const std::string subs = "LivePlay's OSC interface doesn't take subscriptions yet (WP8)";
-    for (const char* name : {"session.subscribe", "session.unsubscribe", "session.bundles"}) t[name] = not_yet(subs);
 
     // What LivePlay sends: a client sending it back is told so.
     for (const char* name : {"out.cuelist_changed", "out.notify", "out.pong", "out.tabs_changed"})

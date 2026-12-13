@@ -195,8 +195,10 @@ add_library(liveplay-osc-plugin STATIC
     src/plugins/osc/shared.cpp
     src/plugins/osc/space.cpp
     src/plugins/osc/state.cpp
+    src/plugins/osc/subs.cpp
     src/plugins/osc/tunnel.cpp
     src/plugins/osc/values.cpp
+    src/plugins/osc/watch.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/osc_map_data.cpp"
 )
 target_include_directories(liveplay-osc-plugin PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -560,7 +562,12 @@ if(LIVEPLAY_BUILD_TESTS)
     # lengths, time text, dB and faders), the frames it takes and what they
     # change, the derived current and next against summaries, and each leaf
     # and query read and written through a fake API.
-    foreach(_osc_test clients lanes address coerce state)
+    #
+    # And the subscriptions (OSC WP8): who a pattern reaches, snapshots,
+    # each change sent once, rates, budgets, bundles, T/F, events, merged
+    # destinations, run on a clock the test drives; and the watcher's passes
+    # through a fake API.
+    foreach(_osc_test clients lanes address coerce state subs)
         add_executable(liveplay-osc-${_osc_test}-tests tests/osc_${_osc_test}_test.cpp src/logger.cpp)
         target_include_directories(liveplay-osc-${_osc_test}-tests
             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins/osc

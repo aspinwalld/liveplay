@@ -97,8 +97,8 @@ const { ok, sleep, short, rest, reply, S, F, I, OSC } = H;
     await ask('/liveplay/state');
     ok('...and a query on /liveplay/reply/… (WP7)', m?.address === '/liveplay/reply/state' && j.status === 'ok' &&
        j.data?.project?.name === 'osc-commands', short(j));
-    await ask('/liveplay/subscribe', [S('//')]);
-    ok('...and a subscription (WP8)', j.status === 'error' && /WP8/.test(j.data?.message), short(j));
+    await ask('/liveplay/subscribe', [S('/liveplay/meter/*')]);
+    ok('...and a meter subscription (WP10)', j.status === 'error' && /WP10/.test(j.data?.message), short(j));
     await ask('/liveplay/pong');
     ok('what only LivePlay sends is refused', j.status === 'error' && /LivePlay sends \/liveplay\/pong/.test(j.data?.message), short(j));
     ok('a reply sent to LivePlay is dropped, never answered (no loop between two servers)',

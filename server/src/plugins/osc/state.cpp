@@ -172,6 +172,11 @@ void State::set_sink(Sink sink) {
     sink_ = std::move(sink);
 }
 
+void State::set_on_change(Changed changed) {
+    std::lock_guard lk{mutex_};
+    changed_ = std::move(changed);
+}
+
 void State::deliver(std::string frame) {
     const auto now = StateClock::now();
     {
@@ -221,6 +226,7 @@ void State::sync() {
     if (overflowed) {
         ++stats_.overflows;
         invalidate_locked();
+        changed_locked("overflow");
         Logger::warn("OSC: more than {} of LivePlay's changes waited at once; everything is read again.", kMaxQueued);
     }
     for (const auto& q : batch) apply_locked(q);
@@ -240,10 +246,18 @@ void State::apply_locked(const Queued& q) {
     }
     ++stats_.frames;
     const std::string type = str(f, "type");
-    if (type == "doc_patch") doc_patch_locked(f, q.at);
-    // The session's first frame, and its first after LivePlay could not
-    // reach it: what was kept may be from before, so it is read again.
-    else if (type == "playback_snapshot") invalidate_locked();
+    if (type == "doc_patch") {
+        doc_patch_locked(f, q.at);
+    } else if (type == "playback_snapshot") {
+        // The session's first frame, and its first after LivePlay could not
+        // reach it: what was kept may be from before, so it is read again.
+        invalidate_locked();
+        changed_locked(type);
+    } else if (type == "cue_state") {
+        // A cue started, stopped, paused or faded: nothing kept here moves,
+        // but what subscribers are sent may.
+        changed_locked(type);
+    }
 }
 
 void State::doc_patch_locked(const json& f, StateClock::time_point at) {
@@ -269,11 +283,21 @@ void State::doc_patch_locked(const json& f, StateClock::time_point at) {
     if (op == "item_added" || op == "item_removed" || op == "items_reordered" || op == "project_changed")
         notify_locked({"/liveplay/cuelist/changed", {}});
     if (op == "tabs_changed") notify_locked({"/liveplay/tabs/changed", {}});
+    if (op_name(op) && !connection_scoped(op)) changed_locked(op);
 }
 
 void State::invalidate_locked() {
     ++generation_;
     advance_ = {};
+}
+
+void State::changed_locked(std::string_view what) {
+    if (!changed_) return;
+    try {
+        changed_(what);
+    } catch (const std::exception& e) {
+        Logger::error("OSC: passing on a change ({}) failed: {}", what, e.what());
+    }
 }
 
 void State::notify_locked(const liveplay::osc::Message& m) {

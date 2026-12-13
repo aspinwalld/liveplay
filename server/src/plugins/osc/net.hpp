@@ -19,9 +19,28 @@
 // A port that can't be had (in use, an address this machine doesn't have) is
 // reported in the status and tried again every 5 s and on every save of the
 // settings; the plugin keeps running (OSC_DEV_GUIDE §4).
+//
+// Subscriptions and destinations (subs.hpp, OSC_DEV_GUIDE §3.7): every
+// kFlushEvery the flush takes what each sink is due and sends it, a client's
+// to where its replies go, a destination's to its host:port over UDP (from
+// the OSC socket, or from one of its own when that can't reach it). A
+// destination named by a host name is looked up off this thread, again every
+// kResolveEvery, and every kRetryResolve while it fails (the last address
+// found is kept). A destination at the same ip:port as a UDP client is
+// merged into it, so each value goes there once.
+//
+// A TCP client is handed pushes only while less than kTcpPushWindow waits
+// for its socket; what it can't take yet waits in the table, newest value
+// only. One whose socket has taken nothing for kTcpStall while something
+// waited is closed with a log line, as is one with over kMaxTcpQueued waiting.
+//
+// The UDP socket asks the system for kUdpBuffer bytes of receive and send
+// buffer, so a burst isn't lost before it is read (the status shows what the
+// system gave).
 // =============================================================================
 #include "clients.hpp"
 #include "shared.hpp"
+#include "subs.hpp"
 
 #include "liveplay/osc/codec.hpp"
 #include "liveplay/osc/framing.hpp"
@@ -40,13 +59,21 @@
 
 namespace liveplay::plugins::osc {
 
+inline constexpr std::size_t kMaxTcpQueued  = 1024 * 1024;
+inline constexpr std::size_t kTcpPushWindow = 64 * 1024;
+inline constexpr auto        kTcpStall      = std::chrono::seconds{2};
+inline constexpr int         kUdpBuffer     = 1024 * 1024;
+inline constexpr auto        kResolveEvery  = std::chrono::seconds{60};
+inline constexpr auto        kRetryResolve  = std::chrono::seconds{5};
+
 class Net {
 public:
     // A message from an admitted client. Runs on the I/O thread: it must only
     // queue the message, never wait.
     using Sink = std::function<void(ClientId, liveplay::osc::Message)>;
 
-    Net(Shared& shared, Sink sink);
+    // `subs` (null in tests): what the flush sends.
+    Net(Shared& shared, Sink sink, Subscriptions* subs = nullptr);
     ~Net();   // stop()
 
     Net(const Net&)            = delete;
@@ -67,6 +94,10 @@ public:
     // One OSC packet to a client, in its framing. Any thread; never blocks.
     // Dropped (and counted) when the client has gone or can't be reached.
     void send(ClientId id, std::string packet);
+
+    // The destinations in force (Subscriptions::set_destinations). Any
+    // thread; returns at once, their hosts found on the way.
+    void set_destinations(std::vector<std::pair<SinkId, DestinationSpec>> list);
 
     // Closes everything and joins the I/O thread. Idempotent.
     void stop();
@@ -98,6 +129,22 @@ private:
     void schedule_sweep();
     void schedule_retry(); // a transport that couldn't listen
 
+    // ---- Subscriptions and destinations
+    struct Destination {
+        SinkId                                 id = 0;
+        DestinationSpec                        spec;
+        std::optional<asio::ip::udp::endpoint> endpoint;
+        std::string                            error;
+        bool                                   literal = false;   // the host is an IP address
+        bool                                   resolving = false;
+        Clock::time_point                      resolved{};
+    };
+    void flush();
+    void schedule_flush();
+    void resolve(Destination& d);
+    void publish_destinations();
+    void send_datagram(const asio::ip::udp::endpoint& to, std::string packet);
+
     // True the first time `key` is seen in a minute: what the log is told.
     bool worth_logging(const std::string& key);
     // True the first time `key` is seen in `every`. I/O thread only.
@@ -125,6 +172,13 @@ private:
     asio::steady_timer sweep_{io_};
     asio::steady_timer retry_{io_};
     bool               retry_armed_ = false;
+
+    Subscriptions*           subs_;
+    asio::steady_timer       flush_{io_};
+    std::vector<Destination> destinations_;
+    asio::ip::udp::resolver  resolver_{io_};
+    asio::ip::udp::socket    out_v4_{io_};   // a destination the OSC socket can't reach
+    asio::ip::udp::socket    out_v6_{io_};
 
     std::map<std::string, Clock::time_point> logged_;   // worth_logging()
 };

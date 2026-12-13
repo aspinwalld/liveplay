@@ -20,7 +20,9 @@
 //   * the sequencer's wait between cues (advance_pending), which no route
 //     reports;
 //   * /liveplay/notify/<op> for each doc_patch, /liveplay/cuelist/changed and
-//     /liveplay/tabs/changed, handed to a sink (subscriptions, WP8).
+//     /liveplay/tabs/changed, handed to a sink (the subscriptions, subs.hpp);
+//   * and it tells the watcher (watch.hpp) what each frame changed, so
+//     subscribers are sent the values that moved.
 // Everything else a leaf reads (the summary, the buses, the master) is read
 // through the API by the message that needs it, so a read answers what REST
 // answers at that moment (space.hpp).
@@ -124,6 +126,12 @@ public:
 
     void set_sink(Sink sink);
 
+    // Told what changed, once it is applied: a doc_patch's op, or
+    // "cue_state", "playback_snapshot", "overflow". Called with the model's
+    // lock held, in frame order: it must only queue (the watcher, watch.hpp).
+    using Changed = std::function<void(std::string_view what)>;
+    void set_on_change(Changed changed);
+
     // The show's document, read again when a frame or its age says so.
     std::shared_ptr<const Document> document(std::string& why);
     Advance advance();
@@ -153,6 +161,7 @@ private:
     void doc_patch_locked(const nlohmann::json& f, StateClock::time_point at);
     void invalidate_locked();
     void notify_locked(const liveplay::osc::Message& m);
+    void changed_locked(std::string_view what);
     void run();
 
     ApiClient&                 api_;
@@ -172,6 +181,7 @@ private:
     std::uint64_t                   document_generation_ = 0;
     Advance                         advance_;
     Sink                            sink_;
+    Changed                         changed_;
     Stats                           stats_;
 
     std::mutex   fetch_mutex_;   // one document read at a time

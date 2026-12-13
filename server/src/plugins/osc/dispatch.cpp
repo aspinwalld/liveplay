@@ -62,8 +62,9 @@ std::string some_addresses(const std::vector<const Address*>& list) {
 } // namespace
 
 const std::vector<std::string_view>& Dispatcher::own_handlers() {
-    static const std::vector<std::string_view> names{"session.ping",       "session.connect",     "session.disconnect",
-                                                     "session.reply_port", "session.always_reply", "system.version"};
+    static const std::vector<std::string_view> names{
+        "session.ping",      "session.connect",     "session.disconnect", "session.reply_port", "session.always_reply",
+        "session.subscribe", "session.unsubscribe", "session.bundles",    "session.booleans",   "system.version"};
     return names;
 }
 
@@ -71,9 +72,10 @@ std::string Dispatcher::check_handlers() {
     return handler_disagreement(AddressMap::embedded(), handler_table(), own_handlers());
 }
 
-Dispatcher::Dispatcher(ApiClient& api, Shared& shared, Send send, State* state)
-    : api_(api), shared_(shared), send_(std::move(send)), state_(state), map_(AddressMap::embedded()),
-      handlers_(handler_table()), lanes_(4, 1024) {}
+Dispatcher::Dispatcher(ApiClient& api, Shared& shared, Send send, State* state, Subscriptions* subs,
+                       std::function<void()> kick)
+    : api_(api), shared_(shared), send_(std::move(send)), state_(state), subs_(subs), kick_(std::move(kick)),
+      map_(AddressMap::embedded()), handlers_(handler_table()), lanes_(4, 1024) {}
 
 Dispatcher::~Dispatcher() { stop(); }
 
@@ -87,8 +89,9 @@ std::optional<Who> Dispatcher::who(ClientId id) const {
     std::lock_guard lk{shared_.mutex};
     const Client* c = shared_.clients.find(id);
     if (!c) return std::nullopt;
-    return Who{c->id, c->transport, c->role, c->token, c->label(), c->always_reply, c->ip.to_string(),
-               c->ip.is_loopback()};
+    return Who{c->id,           c->transport,       c->role,
+               c->token,        c->label(),         c->always_reply,
+               c->ip.to_string(), c->ip.is_loopback(), c->booleans_tf.value_or(false)};
 }
 
 void Dispatcher::handle(ClientId id, const Message& m) {
@@ -254,10 +257,12 @@ std::string Dispatcher::run(const Who& w, const Message& m, const std::vector<Jo
                             Show& show) {
     // As the client: its own API token when the login is on (§3.9).
     ClientApi api{api_, api_.auth_required() ? w.token : std::string{}};
-    std::vector<Outcome> outs;
-    std::vector<Target>  targets;
+    std::vector<Outcome>        outs;
+    std::vector<Target>         targets;
+    std::vector<const Address*> addresses;
     outs.reserve(all.size());
     targets.reserve(all.size());
+    addresses.reserve(all.size());
     for (const auto& job : all) {
         const Address& a = *job.address;
         Outcome o;
@@ -283,7 +288,15 @@ std::string Dispatcher::run(const Who& w, const Message& m, const std::vector<Jo
         if (all.size() > 1 && o.absent) continue;
         outs.push_back(std::move(o));
         targets.push_back(job.target);
+        addresses.push_back(&a);
     }
+    // A command or a write that did something: subscribers are sent what it
+    // changed without waiting for the next frame's pass.
+    if (kick_ && std::any_of(outs.begin(), outs.end(), [](const Outcome& o) { return o.good(); }) &&
+        std::any_of(all.begin(), all.end(), [&](const Job& j) {
+            return is_command(j.address->kind) || (j.address->kind == Kind::leaf && !m.args.empty());
+        }))
+        kick_();
     if (outs.empty())
         return refuse(w, m.address, "error", std::format("{} matches nothing with a value to read", m.address));
 
@@ -291,9 +304,12 @@ std::string Dispatcher::run(const Who& w, const Message& m, const std::vector<Jo
     // An answer (a leaf's value, a query's or the tunnel's) is sent whatever
     // alwaysReply says. The log names the first few.
     std::size_t answered = 0;
-    for (const auto& o : outs) {
+    for (std::size_t k = 0; k < outs.size(); ++k) {
+        const Outcome& o = outs[k];
         if (!o.answer) continue;
-        std::string sent = reply(w, m.address, *o.answer);
+        // A boolean as T/F to a client that asked (/liveplay/booleans tf).
+        const bool tf = w.tf && boolean_leaf(map_, *addresses[k], targets[k]);
+        std::string sent = reply(w, m.address, as_booleans(*o.answer, tf));
         if (++answered <= 3) done += (done.empty() ? "" : "; ") + sent;
     }
     if (answered > 3) done += std::format("; and {} more", answered - 3);
@@ -331,9 +347,12 @@ std::string Dispatcher::session(const Who& w, const Message& m, const Address& a
     if (a.handler == "session.disconnect") return disconnect(w);
     if (a.handler == "session.reply_port") return reply_port(w, m);
     if (a.handler == "session.always_reply") return always_reply(w, m);
-    // Subscriptions (WP8): the table's.
-    Show show{api_, state_};
-    return run(w, m, a, Parsed{}, {Target{}}, show);
+    if (a.handler == "session.subscribe") return subscribe(w, m);
+    if (a.handler == "session.unsubscribe") return unsubscribe(w, m);
+    if (a.handler == "session.bundles") return bundles(w, m);
+    if (a.handler == "session.booleans") return booleans(w, m);
+    // The plugin doesn't start without every handler (check_handlers()).
+    return refuse(w, m.address, "error", "LivePlay has no handler for " + a.handler);
 }
 
 std::string Dispatcher::ping(const Who& w, const Message& m) {
@@ -366,6 +385,9 @@ std::optional<std::string> Dispatcher::version_text(std::string& why) {
         why = "LivePlay's state summary has no server version";
         return std::nullopt;
     }
+    if (subs_)
+        if (const auto hz = server->find("meterBroadcastHz"); hz != server->end() && hz->is_number_integer())
+            subs_->set_ceiling(hz->get<int>());
     std::lock_guard lk{version_mutex_};
     version_ = (*server)["version"].get<std::string>();
     return version_;
@@ -416,7 +438,11 @@ std::string Dispatcher::disconnect(const Who& w) {
         c->token.clear();
         c->reply_port   = 0;
         c->always_reply = false;
+        c->bundles.reset();
+        c->booleans_tf.reset();
     }
+    // Its subscriptions go with its identity (§3.7).
+    if (subs_) subs_->forget(w.id);
     Logger::info("OSC: {} disconnected{}.", w.label, had_token ? "; its API token is forgotten" : "");
     return "its session is reset";
 }
@@ -456,6 +482,81 @@ std::string Dispatcher::always_reply(const Who& w, const Message& m) {
     // Turned on, it says so: the first "ok" this client gets.
     if (*on) return reply(w, m.address, reply_message(m.address, "ok", nlohmann::json{{"alwaysReply", true}}));
     return "only errors are answered now";
+}
+
+std::string Dispatcher::subscribe(const Who& w, const Message& m) {
+    const std::string usage = "/liveplay/subscribe takes a pattern (a string), and may take a rate for its time "
+                              "values (times a second)";
+    if (!subs_) return refuse(w, m.address, "error", "LivePlay's OSC interface takes no subscriptions here");
+    if (m.args.empty() || m.args.size() > 2 || (m.args[0].type != 's' && m.args[0].type != 'S'))
+        return refuse(w, m.address, "error", usage);
+    const std::string& pattern = m.args[0].s;
+    std::optional<double> hz;
+    if (m.args.size() == 2) {
+        hz = as_number(m.args[1]);
+        if (!hz) return refuse(w, m.address, "error", usage + std::format("; found {}", describe(m.args[1])));
+    }
+    if (pattern.starts_with("/liveplay/meter/"))
+        return refuse(w, m.address, "error", "LivePlay's OSC interface doesn't send meters yet (WP10)");
+    // Reading, so the read role may; with the login on, connected first.
+    if (auto answered = may_not(w, m, false)) return *answered;
+    // The server's meterHz is the ceiling on rates (read once, with the version).
+    std::string why;
+    (void)version_text(why);
+    const auto r = subs_->subscribe(w.id, pattern, hz);
+    if (!r.error.empty()) return refuse(w, m.address, "error", r.error);
+    if (kick_) kick_();
+    const std::string done = std::format("{} {} ({} Hz for its time values; {} known now)",
+                                         r.again ? "subscribed again to" : "subscribed to", pattern, r.hz, r.sent);
+    if (!w.always_reply) return done;
+    reply(w, m.address, reply_message(m.address, "ok", nlohmann::json{{"pattern", pattern}, {"hz", r.hz}}));
+    return done;
+}
+
+std::string Dispatcher::unsubscribe(const Who& w, const Message& m) {
+    if (!subs_) return refuse(w, m.address, "error", "LivePlay's OSC interface takes no subscriptions here");
+    if (m.args.size() > 1 || (m.args.size() == 1 && m.args[0].type != 's' && m.args[0].type != 'S'))
+        return refuse(w, m.address, "error",
+                      "/liveplay/unsubscribe takes a pattern it subscribed to, or nothing (every one)");
+    const std::optional<std::string_view> pattern =
+        m.args.empty() ? std::nullopt : std::optional<std::string_view>{m.args[0].s};
+    const std::size_t gone = subs_->unsubscribe(w.id, pattern);
+    if (pattern && gone == 0)
+        return refuse(w, m.address, "error", std::format("this client isn't subscribed to {}", *pattern));
+    const std::string done = std::format("{} subscription{} gone", gone, gone == 1 ? "" : "s");
+    if (!w.always_reply) return done;
+    reply(w, m.address, reply_message(m.address, "ok", nlohmann::json{{"removed", gone}}));
+    return done;
+}
+
+std::string Dispatcher::bundles(const Who& w, const Message& m) {
+    const std::optional<bool> on = m.args.size() == 1 ? as_bool(m.args[0]) : std::nullopt;
+    if (!on)
+        return refuse(w, m.address, "error",
+                      "/liveplay/bundles takes 1 (pack what it is sent into bundles) or 0 (one message a packet)");
+    {
+        std::lock_guard lk{shared_.mutex};
+        Client* c = shared_.clients.find(w.id);
+        if (!c) return "the client has gone";
+        c->bundles = *on;
+    }
+    if (w.always_reply) reply(w, m.address, reply_message(m.address, "ok", nlohmann::json{{"bundles", *on}}));
+    return *on ? "what it is sent comes in bundles" : "one message a packet";
+}
+
+std::string Dispatcher::booleans(const Who& w, const Message& m) {
+    const std::optional<std::string> v = m.args.size() == 1 ? as_text(m.args[0]) : std::nullopt;
+    if (!v || (*v != "tf" && *v != "int"))
+        return refuse(w, m.address, "error",
+                      "/liveplay/booleans takes \"tf\" (send on and off as T and F) or \"int\" (as 1 and 0)");
+    {
+        std::lock_guard lk{shared_.mutex};
+        Client* c = shared_.clients.find(w.id);
+        if (!c) return "the client has gone";
+        c->booleans_tf = *v == "tf";
+    }
+    if (w.always_reply) reply(w, m.address, reply_message(m.address, "ok", nlohmann::json{{"booleans", *v}}));
+    return *v == "tf" ? "on and off go as T and F" : "on and off go as 1 and 0";
 }
 
 std::optional<std::string> Dispatcher::login_refuses(const Who& w) {

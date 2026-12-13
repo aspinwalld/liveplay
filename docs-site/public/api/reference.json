@@ -1169,7 +1169,8 @@
           "udp": {
             "listening": true,
             "address": "0.0.0.0:4482",
-            "error": null
+            "error": null,
+            "receiveBuffer": 1048576
           },
           "tcp": {
             "listening": true,
@@ -1190,9 +1191,32 @@
               "leaseLeftMs": 29588,
               "packetsIn": 212,
               "packetsOut": 208,
-              "errorsSuppressed": 0
+              "errorsSuppressed": 0,
+              "subscriptions": 2,
+              "bundles": false,
+              "booleans": "int"
             }
           ],
+          "destinations": [
+            {
+              "name": "Lighting desk",
+              "host": "10.0.0.40",
+              "port": 9000,
+              "enabled": true,
+              "address": "10.0.0.40:9000",
+              "error": null,
+              "pushed": 1532,
+              "waiting": 0,
+              "mergedWith": null
+            }
+          ],
+          "watch": {
+            "watched": 214,
+            "passes": 380,
+            "timePasses": 2410,
+            "lastPassMs": 3.2,
+            "known": 214
+          },
           "counters": {
             "packetsIn": 230,
             "messagesIn": 231,
@@ -1206,7 +1230,10 @@
             "queueDrops": 0,
             "admitted": 4,
             "expired": 1,
-            "closed": 0
+            "closed": 0,
+            "pushed": 3954,
+            "pushDropped": 0,
+            "eventsDropped": 0
           }
         }
       },
@@ -1217,7 +1244,8 @@
       "relatedSchemas": [
         "OscPluginStatus",
         "OscClient",
-        "OscCounters"
+        "OscCounters",
+        "OscDestinationStatus"
       ]
     },
     {
@@ -7854,7 +7882,7 @@
           "object",
           "Yes",
           "-",
-          "listening boolean; address string or null (\"0.0.0.0:4482\", \"[::1]:4482\"), set while listening; error string or null, why it could not listen (\"UDP could not listen on 0.0.0.0:4482: ...\"). A transport that can't listen tries again every 5 s; saving the settings, changed or not, tries at once."
+          "listening boolean; address string or null (\"0.0.0.0:4482\", \"[::1]:4482\"), set while listening; error string or null, why it could not listen (\"UDP could not listen on 0.0.0.0:4482: ...\"). A transport that can't listen tries again every 5 s; saving the settings, changed or not, tries at once. UDP also has receiveBuffer, an integer: the receive buffer the system gave the socket, in bytes, read back after LivePlay asked for 1 MiB (Linux gives at most net.core.rmem_max, and its own figure, which counts the kernel's bookkeeping, is twice this one); absent when the system doesn't say."
         ],
         [
           "clients",
@@ -7862,6 +7890,20 @@
           "Yes",
           "[]",
           "The clients admitted now, oldest first."
+        ],
+        [
+          "destinations",
+          "OscDestinationStatus[]",
+          "Yes",
+          "[]",
+          "Every entry of osc.destinations, in the settings' order, and how sending to it is going."
+        ],
+        [
+          "watch",
+          "object or null",
+          "Yes",
+          "null",
+          "What the plugin reads for subscribers and destinations: watched (values read in the last full pass), passes (full passes), timePasses (passes of the time values alone, while a cue is on air), lastPassMs (the last full pass, in milliseconds), known (values kept). null while OSC is off."
         ],
         [
           "counters",
@@ -7952,6 +7994,27 @@
           "Yes",
           "0",
           "Error replies not sent to it because it was refused more than 20 times a second."
+        ],
+        [
+          "subscriptions",
+          "integer",
+          "Yes",
+          "0",
+          "Patterns it subscribed to with /liveplay/subscribe (at most osc.maxPatternsPerClient)."
+        ],
+        [
+          "bundles",
+          "boolean",
+          "Yes",
+          "false",
+          "Set with /liveplay/bundles 1: what it is pushed goes in bundles of at most 1400 bytes."
+        ],
+        [
+          "booleans",
+          "string",
+          "Yes",
+          "int",
+          "tf or int, set with /liveplay/booleans: how on and off are sent to it, in pushes and in read answers."
         ]
       ]
     },
@@ -8021,6 +8084,75 @@
           "Yes",
           "0",
           "Clients admitted; UDP clients forgotten when their lease ran out; TCP connections closed by LivePlay or the client."
+        ],
+        [
+          "pushed",
+          "integer",
+          "Yes",
+          "0",
+          "Messages sent to subscribers and destinations (a bundle holds several)."
+        ],
+        [
+          "pushDropped",
+          "integer",
+          "Yes",
+          "0",
+          "Pushes not sent because one message was too big for a UDP packet (over 8192 bytes); a TCP client is sent them."
+        ],
+        [
+          "eventsDropped",
+          "integer",
+          "Yes",
+          "0",
+          "Notifications dropped, oldest first, because a subscriber or destination had 256 waiting."
+        ]
+      ]
+    },
+    {
+      "name": "OscDestinationStatus",
+      "description": "One of osc.destinations, and how sending to it is going. A destination at the same address and port as a UDP client is sent through that client (mergedWith), each value once.",
+      "fields": [
+        [
+          "name, host, port, enabled",
+          "string, string, integer, boolean",
+          "Yes",
+          "-",
+          "As the settings have them."
+        ],
+        [
+          "address",
+          "string or null",
+          "Yes",
+          "null",
+          "Where it is sent, its host looked up (IPv4 first): \"10.0.0.40:9000\". null while it is disabled or until its host is found. A name is looked up again every 60 s, and every 5 s while it can't be found."
+        ],
+        [
+          "error",
+          "string or null",
+          "Yes",
+          "null",
+          "Why it can't be sent to (\"its host 'desk.local' can't be found\"); it keeps the last address it had."
+        ],
+        [
+          "pushed",
+          "integer",
+          "Yes",
+          "0",
+          "Messages sent to it."
+        ],
+        [
+          "waiting",
+          "integer",
+          "Yes",
+          "0",
+          "Values and notifications not sent yet: its budget (osc.clientBytesPerSecond) paces it."
+        ],
+        [
+          "mergedWith",
+          "integer or null",
+          "Yes",
+          "null",
+          "The id of the UDP client at its address and port, which it is sent through; null when there is none."
         ]
       ]
     },

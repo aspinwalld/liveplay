@@ -316,7 +316,7 @@
       "handler": "session.subscribe",
       "covers": ["ws:set_meter_hz"],
       "since": "2.7.0",
-      "doc": "Pattern, optional rate in Hz for time and meter leaves; snapshot first, then changes (D-10)"
+      "doc": "Pattern, optional rate in Hz for time and meter leaves (10 by default, at most the server's meterHz); snapshot first, then changes (D-10). Meters only for a pattern starting /liveplay/meter/, notifications only for one starting /liveplay/notify/ (D-39)"
     },
     {
       "address": "/liveplay/unsubscribe",
@@ -355,6 +355,15 @@
       "doc": "1: pack each flush into bundles under the UDP MTU"
     },
     {
+      "address": "/liveplay/booleans",
+      "kind": "session",
+      "args": "s",
+      "handler": "session.booleans",
+      "covers": [],
+      "since": "2.7.0",
+      "doc": "tf: on and off are sent as T and F; int (the default): as 1 and 0. Pushes and read answers (D-39)"
+    },
+    {
       "address": "/liveplay/api",
       "kind": "tunnel",
       "args": "ss[s]",
@@ -381,7 +390,7 @@
       "handler": "out.notify",
       "covers": ["frame:doc_patch", "patch:project_changed", "patch:project_migrated", "patch:item_added", "patch:item_updated", "patch:item_removed", "patch:items_reordered", "patch:cart_slot_set", "patch:cart_slot_cleared", "patch:settings_patched", "patch:buses_patched", "patch:outputs_changed", "patch:bus_pfl_changed", "patch:bus_pfl_cleared", "patch:monitor_mono_changed", "patch:preview_started", "patch:preview_stopped", "patch:master_gain_changed", "patch:limiter_changed", "patch:output_channel_gain_changed", "patch:next_item_set", "patch:selection_changed", "patch:show_mode_changed", "patch:locale_changed", "patch:waveform_ready", "patch:waveform_failed", "patch:advance_pending", "patch:event_fired", "patch:event_connections_changed", "patch:tabs_changed", "patch:cart_keys_changed"],
       "since": "2.7.0",
-      "doc": "Every doc_patch operation as JSON (the frame minus type)"
+      "doc": "Every doc_patch operation as JSON (the frame minus type); only to a subscription whose pattern starts /liveplay/notify/ (D-39)"
     },
     {
       "address": "/liveplay/health",

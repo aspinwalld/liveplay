@@ -28,12 +28,16 @@
 //     cart-wall or mixer order;
 //   * answered (§3.4): an error or a refusal on /liveplay/reply/<address>,
 //     within the client's error budget; "ok" only after /liveplay/alwaysReply 1.
-// The session's addresses, and /liveplay/version, are answered here.
+// The session's addresses, and /liveplay/version, are answered here: the
+// subscriptions among them (subs.hpp), whose values the watcher reads
+// (watch.hpp). A write, or a command, asks the watcher to read again at once,
+// so subscribers are sent what it changed.
 // =============================================================================
 #include "address_map.hpp"
 #include "handlers.hpp"
 #include "lanes.hpp"
 #include "shared.hpp"
+#include "subs.hpp"
 
 #include "liveplay/osc/codec.hpp"
 #include "liveplay/osc/pattern.hpp"
@@ -60,8 +64,11 @@ public:
     using Send = std::function<void(ClientId, std::string packet)>;
 
     // `state` is the state model the show is read from; null (tests), each
-    // message reads it through the API.
-    Dispatcher(ApiClient& api, Shared& shared, Send send, State* state = nullptr);
+    // message reads it through the API. `subs` holds the subscriptions, and
+    // `kick` asks the watcher to read again; null and empty (tests), the
+    // subscription addresses answer that they can't be had here.
+    Dispatcher(ApiClient& api, Shared& shared, Send send, State* state = nullptr, Subscriptions* subs = nullptr,
+               std::function<void()> kick = {});
     ~Dispatcher();   // stop()
 
     Dispatcher(const Dispatcher&)            = delete;
@@ -116,12 +123,17 @@ private:
     std::string session(const Who& w, const liveplay::osc::Message& m, const Address& a);
     std::string ping(const Who& w, const liveplay::osc::Message& m);
     std::string version(const Who& w, const liveplay::osc::Message& m);
-    // The server's version, read once; nullopt, with why, when it can't be.
+    // The server's version (and its meterHz, the ceiling on subscription
+    // rates), read once; nullopt, with why, when it can't be.
     std::optional<std::string> version_text(std::string& why);
     std::string connect(const Who& w, const liveplay::osc::Message& m);
     std::string disconnect(const Who& w);
     std::string reply_port(const Who& w, const liveplay::osc::Message& m);
     std::string always_reply(const Who& w, const liveplay::osc::Message& m);
+    std::string subscribe(const Who& w, const liveplay::osc::Message& m);
+    std::string unsubscribe(const Who& w, const liveplay::osc::Message& m);
+    std::string bundles(const Who& w, const liveplay::osc::Message& m);
+    std::string booleans(const Who& w, const liveplay::osc::Message& m);
 
     // nullopt when the login lets this client act; otherwise why not. With
     // the login on, its token is checked with the server each time.
@@ -139,6 +151,8 @@ private:
     Shared&             shared_;
     Send                send_;
     State*              state_;
+    Subscriptions*      subs_;
+    std::function<void()> kick_;
     const AddressMap&   map_;
     const HandlerTable  handlers_;
     std::mutex          version_mutex_;

@@ -7,6 +7,7 @@
 
 #include "liveplay/logger.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <format>
 #include <future>
@@ -15,10 +16,6 @@
 namespace liveplay::plugins::osc {
 
 namespace {
-
-// What one TCP client may have waiting to be sent before it is closed for not
-// reading it. WP8's per-client byte budget replaces this with a rate.
-constexpr std::size_t kMaxTcpQueued = 1024 * 1024;
 
 constexpr auto kSweepEvery = std::chrono::milliseconds{500};
 constexpr auto kRetryEvery = std::chrono::seconds{5};
@@ -42,13 +39,14 @@ struct Net::Session {
     std::array<char, 16384>      buf{};
     std::deque<std::string>      out;            // framed packets waiting to be written
     std::size_t                  queued = 0;     // their bytes
+    Clock::time_point            since{};        // its socket last took something, or something began to wait
     std::size_t                  dropped_seen = 0;
     bool                         writing = false;
     bool                         closed = false;
     bool                         framing_known = false;
 };
 
-Net::Net(Shared& shared, Sink sink) : shared_(shared), sink_(std::move(sink)) {}
+Net::Net(Shared& shared, Sink sink, Subscriptions* subs) : shared_(shared), sink_(std::move(sink)), subs_(subs) {}
 
 Net::~Net() { stop(); }
 
@@ -60,6 +58,7 @@ void Net::start() {
     open_udp();
     open_tcp();
     schedule_sweep();
+    if (subs_) schedule_flush();
     work_.emplace(asio::make_work_guard(io_));
     thread_ = std::thread([this] {
         for (;;) {
@@ -83,10 +82,14 @@ void Net::stop() {
         sweep_.cancel();
         retry_.cancel();
         accept_pause_.cancel();
+        flush_.cancel();
+        resolver_.cancel();
         ++udp_gen_;
         ++tcp_gen_;
         asio::error_code ignored;
         udp_.close(ignored);
+        out_v4_.close(ignored);
+        out_v6_.close(ignored);
         acceptor_.close(ignored);
         std::vector<ClientId> ids;
         for (const auto& [id, s] : sessions_) ids.push_back(id);
@@ -164,6 +167,15 @@ void Net::open_udp() {
                 st.error = "UDP could not listen on " + st.address + ": " + ec.message();
             } else {
                 st.listening = true;
+                // Room for a burst (the system may give less: the status says
+                // what it gave), and leave to send to a broadcast address.
+                asio::error_code ignored;
+                udp_.set_option(asio::socket_base::receive_buffer_size(kUdpBuffer), ignored);
+                udp_.set_option(asio::socket_base::send_buffer_size(kUdpBuffer), ignored);
+                udp_.set_option(asio::socket_base::broadcast(true), ignored);
+                asio::socket_base::receive_buffer_size got;
+                udp_.get_option(got, ignored);
+                if (!ignored) st.receive_buffer = got.value();
             }
         }
     }
@@ -522,6 +534,7 @@ void Net::write(const std::shared_ptr<Session>& s) {
             shared_.counters.bytes_out += n;
             s->queued -= s->out.front().size();
             s->out.pop_front();
+            s->since = Clock::now();
             write(s);
         });
 }
@@ -617,9 +630,216 @@ void Net::send_now(ClientId id, std::string packet) {
         close_session(id, "it isn't reading what LivePlay sends it (over 1 MiB waiting)");
         return;
     }
+    if (s->out.empty()) s->since = Clock::now();
     s->queued += framed.size();
     s->out.push_back(std::move(framed));
     if (!s->writing) write(s);
+}
+
+// ---- Subscriptions and destinations ----------------------------------------
+
+void Net::set_destinations(std::vector<std::pair<SinkId, DestinationSpec>> list) {
+    asio::post(io_, [this, list = std::move(list)]() mutable {
+        std::vector<Destination> next;
+        for (auto& [id, spec] : list) {
+            // One whose sink is unchanged keeps what was found of its host.
+            const auto old = std::find_if(destinations_.begin(), destinations_.end(),
+                                          [&](const Destination& d) { return d.id == id; });
+            if (old != destinations_.end()) {
+                next.push_back(std::move(*old));
+                continue;
+            }
+            Destination d;
+            d.id   = id;
+            d.spec = std::move(spec);
+            asio::error_code ec;
+            const auto ip = asio::ip::make_address(d.spec.host, ec);
+            if (!ec) {
+                d.literal  = true;
+                d.endpoint = asio::ip::udp::endpoint{unmapped(ip), d.spec.port};
+            }
+            next.push_back(std::move(d));
+        }
+        destinations_ = std::move(next);
+        for (auto& d : destinations_)
+            if (!d.literal && !d.resolving && d.resolved == Clock::time_point{}) resolve(d);
+        publish_destinations();
+    });
+}
+
+void Net::resolve(Destination& d) {
+    d.resolving = true;
+    const SinkId id = d.id;
+    const std::string host = d.spec.host;
+    resolver_.async_resolve(host, std::to_string(d.spec.port),
+        [this, id, host](const asio::error_code& ec, const asio::ip::udp::resolver::results_type& results) {
+            if (ec == asio::error::operation_aborted) return;
+            const auto it = std::find_if(destinations_.begin(), destinations_.end(),
+                                         [&](const Destination& x) { return x.id == id; });
+            if (it == destinations_.end()) return;   // gone from the settings meanwhile
+            Destination& d = *it;
+            d.resolving = false;
+            d.resolved  = Clock::now();
+            std::optional<asio::ip::udp::endpoint> found;
+            for (const auto& r : results) {
+                // IPv4 first: a name with both most often means a LAN device.
+                const auto ep = asio::ip::udp::endpoint{unmapped(r.endpoint().address()), r.endpoint().port()};
+                if (!found || (ep.address().is_v4() && !found->address().is_v4())) found = ep;
+            }
+            std::string error;
+            if (ec || !found) {
+                error = std::format("its host '{}' can't be found{}", host, ec ? ": " + ec.message() : "");
+                if (d.endpoint) error += std::format("; still sending to {}", endpoint_text(d.endpoint->address(), d.endpoint->port()));
+            } else {
+                d.endpoint = found;
+            }
+            if (!error.empty() && error != d.error)
+                Logger::warn("OSC: destination '{}': {}. Trying again every {} s.", d.spec.name, error,
+                             kRetryResolve.count());
+            d.error = error;
+            publish_destinations();
+        });
+}
+
+void Net::publish_destinations() {
+    std::vector<DestinationState> out;
+    for (const auto& d : destinations_)
+        out.push_back({d.id, d.spec.name, d.endpoint ? endpoint_text(d.endpoint->address(), d.endpoint->port()) : "",
+                       d.error});
+    std::lock_guard lk{shared_.mutex};
+    shared_.destinations = std::move(out);
+}
+
+void Net::send_datagram(const asio::ip::udp::endpoint& to, std::string packet) {
+    // From the OSC socket where it can reach `to` (a device then sees LivePlay's
+    // port), else from a socket of the destination's family.
+    asio::ip::udp::socket* sock = nullptr;
+    asio::ip::udp::endpoint target = to;
+    if (udp_.is_open()) {
+        asio::error_code ec;
+        const auto local = udp_.local_endpoint(ec);
+        if (!ec) {
+            const auto la = local.address();
+            const bool unspecified = la.is_unspecified();
+            if (la.is_v4() && to.address().is_v4() && (!la.is_loopback() || to.address().is_loopback())) {
+                sock = &udp_;
+            } else if (la.is_v6() && unspecified && to.address().is_v4()) {
+                sock   = &udp_;   // dual stack: the IPv4 address, mapped
+                target = asio::ip::udp::endpoint{asio::ip::make_address_v6(asio::ip::v4_mapped, to.address().to_v4()),
+                                                 to.port()};
+            } else if (la.is_v6() && to.address().is_v6() && (!la.is_loopback() || to.address().is_loopback())) {
+                sock = &udp_;
+            }
+        }
+    }
+    if (!sock) {
+        auto& own = to.address().is_v4() ? out_v4_ : out_v6_;
+        if (!own.is_open()) {
+            asio::error_code ec;
+            own.open(to.address().is_v4() ? asio::ip::udp::v4() : asio::ip::udp::v6(), ec);
+            if (!ec) {
+                asio::error_code ignored;
+                own.set_option(asio::socket_base::broadcast(true), ignored);
+                own.set_option(asio::socket_base::send_buffer_size(kUdpBuffer), ignored);
+            }
+            if (ec) {
+                ++shared_.counters.send_failures;
+                return;
+            }
+        }
+        sock = &own;
+    }
+    auto data = std::make_shared<std::string>(std::move(packet));
+    sock->async_send_to(asio::buffer(*data), target, [this, data](const asio::error_code& e, std::size_t n) {
+        if (e) {
+            ++shared_.counters.send_failures;
+        } else {
+            ++shared_.counters.packets_out;
+            shared_.counters.bytes_out += n;
+        }
+    });
+}
+
+void Net::flush() {
+    const auto now = Clock::now();
+    struct View {
+        ClientId          id;
+        Transport         transport;
+        asio::ip::address ip;
+        std::uint16_t     port;   // where its replies go
+        SinkOptions       options;
+    };
+    std::vector<View>   views;
+    std::vector<SinkId> ids;
+    {
+        std::lock_guard lk{shared_.mutex};
+        for (const auto& [id, c] : shared_.clients.all()) {
+            views.push_back({id, c.transport, c.ip,
+                             c.transport == Transport::udp && c.reply_port ? c.reply_port : c.port,
+                             SinkOptions{c.booleans_tf, c.bundles, c.transport == Transport::udp}});
+            ids.push_back(id);
+        }
+    }
+    subs_->retain(ids);
+
+    // A destination at a UDP client's reply address is merged into it.
+    std::map<SinkId, SinkId> merges;
+    for (const auto& d : destinations_) {
+        if (!d.endpoint) continue;
+        for (const auto& v : views)
+            if (v.transport == Transport::udp && v.ip == d.endpoint->address() && v.port == d.endpoint->port()) {
+                merges[d.id] = v.id;
+                break;
+            }
+    }
+    subs_->set_merges(merges);
+
+    for (const SinkId sink : subs_->sinks()) {
+        if (is_destination(sink)) {
+            const auto d = std::find_if(destinations_.begin(), destinations_.end(),
+                                        [&](const Destination& x) { return x.id == sink; });
+            if (d == destinations_.end() || !d->endpoint) continue;   // its host isn't found yet: it waits
+            const auto to = *d->endpoint;
+            for (auto& p : subs_->take(sink, now, SinkOptions{})) send_datagram(to, std::move(p));
+            continue;
+        }
+        const auto v = std::find_if(views.begin(), views.end(), [&](const View& x) { return x.id == sink; });
+        if (v == views.end()) continue;
+        if (v->transport == Transport::tcp) {
+            const auto it = sessions_.find(sink);
+            // Its socket is behind: the newest values wait in the table.
+            if (it == sessions_.end() || it->second->queued >= kTcpPushWindow) continue;
+        }
+        for (auto& p : subs_->take(sink, now, v->options)) send_now(sink, std::move(p));
+    }
+
+    // A connection whose socket has taken nothing for kTcpStall while
+    // something waited isn't reading: closed, not queued for without end.
+    std::vector<ClientId> stalled;
+    for (const auto& [id, sess] : sessions_)
+        if (!sess->out.empty() && now - sess->since > kTcpStall) stalled.push_back(id);
+    for (const ClientId id : stalled)
+        close_session(id, std::format("it isn't reading what LivePlay sends it (nothing taken for {} s)",
+                                      std::chrono::duration_cast<std::chrono::seconds>(kTcpStall).count()));
+
+    // A host name is looked up again now and then, sooner while it fails.
+    for (auto& d : destinations_)
+        if (!d.literal && !d.resolving && now - d.resolved >= (d.error.empty() ? kResolveEvery : kRetryResolve))
+            resolve(d);
+}
+
+void Net::schedule_flush() {
+    flush_.expires_after(kFlushEvery);
+    flush_.async_wait([this](const asio::error_code& ec) {
+        if (ec) return;
+        try {
+            flush();
+        } catch (const std::exception& e) {
+            if (worth_logging(std::string{"flush "} + e.what()))
+                Logger::error("OSC: sending to subscribers failed: {}", e.what());
+        }
+        schedule_flush();
+    });
 }
 
 void Net::sweep() {

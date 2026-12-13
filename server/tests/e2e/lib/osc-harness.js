@@ -190,6 +190,82 @@ module.exports = function harness({ port, exe }) {
     return c;
   };
 
+  // ---- Clients that keep every packet, with when it came (WP8) ----------------------
+  // The ones above open bundles and keep no times. These keep, for each packet,
+  // when it arrived (performance.now()), its size, whether it was a bundle, its
+  // messages, and the port it came from.
+
+  const packet = (buf, from = 0) => {
+    let msgs;
+    try { msgs = OSC.messages(OSC.decode(buf)); } catch { msgs = [{ address: '(not OSC)', args: [] }]; }
+    return { at: performance.now(), size: buf.length, bundle: buf.toString('latin1', 0, 8) === '#bundle\0', msgs, from };
+  };
+
+  H.udpTimed = async () => {
+    const sock = dgram.createSocket('udp4');
+    const packets = [];
+    sock.on('message', (buf, rinfo) => packets.push(packet(buf, rinfo.port)));
+    sock.on('error', () => {});
+    await new Promise((res) => sock.bind(0, '127.0.0.1', res));
+    const c = {
+      packets, port: sock.address().port,
+      send(address, args = []) { sock.send(OSC.message(address, args), OSC1, '127.0.0.1'); },
+      close() { try { sock.close(); } catch { /* closed */ } },
+    };
+    H.opened.push(c);
+    return c;
+  };
+
+  H.tcpTimed = async () => {
+    const sock = net.connect(OSC1, '127.0.0.1');
+    const packets = [];
+    const reader = new OSC.SlipReader();
+    sock.on('data', (chunk) => { for (const p of reader.feed(chunk)) packets.push(packet(p, OSC1)); });
+    sock.on('error', () => {});
+    await new Promise((res) => { sock.once('connect', res); sock.once('close', res); });
+    const c = {
+      packets, sock, port: sock.localPort,
+      send(address, args = []) { sock.write(OSC.slipFrame(OSC.message(address, args))); },
+      close() { sock.destroy(); },
+    };
+    H.opened.push(c);
+    return c;
+  };
+
+  // A timed client's messages (from packet `from` on); its pushes (no replies);
+  // those on one address.
+  H.msgs = (c, from = 0) => c.packets.slice(from).flatMap(p => p.msgs);
+  H.pushes = (c, from = 0) => H.msgs(c, from).filter(m => !m.address.startsWith('/liveplay/reply/'));
+  H.on = (c, address, from = 0) => H.msgs(c, from).filter(m => m.address === address);
+  // What `test` returns once it is truthy, checked every 2 ms; null after `ms`.
+  H.waitFor = async (test, ms = 3000) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const v = test();
+      if (v) return v;
+      if (Date.now() > end) return null;
+      await H.sleep(2);
+    }
+  };
+  // Sends from a timed client, and waits for the answer on /liveplay/reply/….
+  H.askTimed = async (c, address, args = []) => {
+    const from = c.packets.length;
+    const answer = `/liveplay/reply/${address.replace(/^\/liveplay\//, '')}`;
+    c.send(address, args);
+    const m = await H.waitFor(() => H.msgs(c, from).find(x => x.address === answer));
+    return m ? H.reply(m) : { status: 'no answer' };
+  };
+  // Until a timed client has had nothing for `ms` (true), at most `most` (false).
+  H.quiet = async (c, ms, most) => {
+    const end = Date.now() + most;
+    for (;;) {
+      await H.sleep(100);
+      const last = c.packets.at(-1)?.at ?? 0;
+      if (c.packets.length && performance.now() - last > ms) return true;
+      if (Date.now() > end) return false;
+    }
+  };
+
   // The JSON of a /liveplay/reply/… message.
   H.reply = (m) => { try { return JSON.parse(m.args[0].value); } catch { return {}; } };
   H.S = (value) => ({ type: 's', value });

@@ -25,9 +25,9 @@
 //   handlers_project.cpp    load, close, save; the project's leaves
 //   handlers_query.cpp      the structured reads (/liveplay/state, /cuelist…)
 //   tunnel.cpp              /liveplay/api
-//   handlers_later.cpp      what later work builds (subscriptions, meters),
-//                           and what only LivePlay sends
-// The session's addresses (ping, connect…) are the dispatcher's own.
+//   handlers_later.cpp      what later work builds (meters), and what only
+//                           LivePlay sends
+// The session's addresses (ping, connect, subscribe…) are the dispatcher's own.
 //
 // A leaf (§3.2) is a Reader and, when it is writable, a Writer, joined by
 // leaf(): no argument reads it, one writes it (coerced to the leaf's type)
@@ -72,6 +72,7 @@ struct Who {
     bool        always_reply = false;
     std::string ip;             // as GET /api/whoami would show it: "127.0.0.1", "::1"
     bool        local = false;  // a loopback address: this computer
+    bool        tf = false;     // /liveplay/booleans tf: a boolean answers T/F
 };
 
 // How one call of a handler ended.
@@ -200,6 +201,13 @@ std::optional<nlohmann::json> coerce(const Address& a, const liveplay::osc::Arg&
 // the address as sent.
 const std::string& answer_address(const Call& c);
 
+// Whether a leaf's value is a boolean (1/0, or T/F to a client or destination
+// that asked for them): the map's type, or a show setting's own.
+bool boolean_leaf(const AddressMap& map, const Address& a, const Target& t);
+
+// A leaf's answer as one client takes it: a boolean as T/F when it asked.
+liveplay::osc::Message as_booleans(liveplay::osc::Message m, bool tf);
+
 // A string field of an object; "" when it isn't one.
 std::string text_of(const nlohmann::json& j, const char* key);
 
@@ -221,7 +229,7 @@ void add_bus_handlers(HandlerTable& t);
 void add_project_handlers(HandlerTable& t);
 void add_tunnel_handler(HandlerTable& t);
 void add_query_handlers(HandlerTable& t);
-void add_later_handlers(HandlerTable& t);    // subscriptions, meters; LivePlay's own messages
+void add_later_handlers(HandlerTable& t);    // meters; LivePlay's own messages
 
 // Every handler but the ones the dispatcher answers itself
 // (Dispatcher::own_handlers(): the session's, and /liveplay/version).

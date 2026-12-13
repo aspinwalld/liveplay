@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace liveplay::plugins::osc {
 
@@ -33,6 +34,9 @@ struct Counters {
     std::atomic<std::uint64_t> admitted{0};
     std::atomic<std::uint64_t> expired{0};          // UDP clients whose lease ran out
     std::atomic<std::uint64_t> closed{0};           // TCP connections closed
+    std::atomic<std::uint64_t> pushed{0};           // messages sent to subscribers and destinations
+    std::atomic<std::uint64_t> push_dropped{0};     // pushes too big for one UDP packet
+    std::atomic<std::uint64_t> events_dropped{0};   // notifications dropped: a sink had kMaxEvents waiting
 
     nlohmann::json to_json() const;
 };
@@ -42,8 +46,17 @@ struct TransportState {
     bool        listening = false;
     std::string address;   // where it listens, or tried to ("127.0.0.1:4482"); "" when not wanted
     std::string error;     // why it isn't listening; "" when it is, or isn't wanted
+    int         receive_buffer = 0;   // UDP: the socket's receive buffer as the system set it; 0 unknown
 
     nlohmann::json to_json() const;
+};
+
+// A broadcast destination as the network layer last found it.
+struct DestinationState {
+    std::uint64_t sink = 0;     // its sink in the subscription table
+    std::string   name;
+    std::string   address;      // "192.168.1.40:9000" once its host is found; "" until then
+    std::string   error;        // why it can't be sent to; ""
 };
 
 struct Shared {
@@ -53,6 +66,7 @@ struct Shared {
     Settings           settings;   // in force
     ClientTable        clients;
     TransportState     udp, tcp;
+    std::vector<DestinationState> destinations;   // the enabled ones, as the network layer has them
     Counters&          counters;   // the plugin's: they outlive this
 };
 

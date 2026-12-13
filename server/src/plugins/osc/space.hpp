@@ -104,6 +104,12 @@ public:
     // Forgets every read, so the next is made again: after a write.
     void forget();
 
+    // What the watcher (watch.hpp) kept from an earlier pass: a GET this Show
+    // then answers without asking LivePlay again.
+    void seed(const std::string& path, std::shared_ptr<const nlohmann::json> body);
+    // Every GET this Show made (or was given) that LivePlay answered.
+    std::vector<std::pair<std::string, std::shared_ptr<const nlohmann::json>>> answered() const;
+
     // "2.35" → the zero-based path. nullopt, with `why`, for a number no cue
     // can have.
     std::optional<std::vector<int>> cue_index(std::string_view number, std::string& why);
@@ -131,9 +137,9 @@ public:
 private:
     // One read's answer, or why there is none: either is kept for the message.
     struct Cached {
-        bool                          tried = false;
-        std::optional<nlohmann::json> body;
-        std::string                   error;
+        bool                                  tried = false;
+        std::shared_ptr<const nlohmann::json> body;
+        std::string                           error;
     };
 
     ApiClient&                      api_;

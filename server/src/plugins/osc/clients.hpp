@@ -44,6 +44,10 @@ struct Client {
     std::uint16_t     reply_port = 0;  // UDP: where replies go; 0 = `port` (/liveplay/replyPort)
     std::string       token;           // the API token it connected with; never logged
     bool              always_reply = false;   // /liveplay/alwaysReply 1: "ok" for commands too
+    // /liveplay/bundles and /liveplay/booleans; unset, a destination merged
+    // into it decides (subs.hpp), else no bundles and 1/0.
+    std::optional<bool> bundles;
+    std::optional<bool> booleans_tf;
     std::string       framing;         // TCP: "slip" or "lengthPrefix" once it has spoken
     Clock::time_point admitted{};
     Clock::time_point last_seen{};
